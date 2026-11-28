@@ -67,6 +67,12 @@ ApplicationWindow {
     // The genre the keyboard is on.
     property int chosen: Math.max(0, flow.genres.indexOf(flow.lastGenre))
     property bool paused: false
+
+    // The sink the music plays through: the one of the monitor the window is on,
+    // asked of the desktop's router. PipeWire pins a stream to the device it was
+    // opened on (and then refuses to move it), so the player has to open on the
+    // right one -- and re-open when the window crosses monitors.
+    property string monitorSink: backend.sinkForMonitor(screen ? screen.name : "")
     readonly property TunePlayer player: playerLoader.item as TunePlayer
     // No tune to play yet: the first one, or the next after a skip, is on its way.
     readonly property bool waiting: flow.genre !== "" && flow.track.toString() === "" && flow.error === ""
@@ -208,6 +214,7 @@ ApplicationWindow {
         active: false
         sourceComponent: TunePlayer {
             source: win.flow.track
+            sink: win.monitorSink
             paused: win.paused
             onEnded: win.flow.next()
             onSought: position => backend.mpris.moved(position)

@@ -33,9 +33,23 @@ public:
     Mpris *mpris() { return &m_mpris; }
     void setInitialGenre(const QString &genre) { m_initialGenre = genre; }
 
+    // The sink a window on this monitor should play through, named as PipeWire
+    // names it, so the player can open its stream on the right one. Asked of
+    // hypr-audio-follow, which resolves monitors from their ELD (and answers
+    // nothing when the output chosen on purpose is not a monitor, leaving the
+    // default to stand). A stream opened on a named sink is pinned there by
+    // pipewire-pulse and cannot be moved afterwards, so it has to be right the
+    // first time.
+    Q_INVOKABLE QString sinkForMonitor(const QString &monitor);
+
 private:
     Models m_models;
     Flow m_flow;
     Mpris m_mpris;
     QString m_initialGenre;
+    // The last monitor asked about, and the answer: the ELD read costs a few
+    // processes and the answer only changes on a monitor switch.
+    QString m_sinkMonitor;
+    QString m_sinkName;
+    qint64 m_sinkAsked = 0;
 };

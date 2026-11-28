@@ -8,6 +8,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QNetworkReply>
+#include <QPointer>
 #include <QProcess>
 #include <QRandomGenerator>
 #include <QRegularExpression>
@@ -484,15 +485,18 @@ void Flow::compose() {
     if (sung && m_lyricist && m_lyricist->enabled() && m_lyricist->configured()
         && (!ownLanguage.isEmpty() || m_lyricist->allGenres())) {
         const int run = m_run;
+        QPointer<Flow> self(this);
         m_lyricist->compose(Genres::name(m_genre), caption, language,
-                            [this, run, caption, language, sung](const Lyricist::Written &written) {
-            if (run != m_run)
+                            [self, run, caption, language, sung](const Lyricist::Written &written) {
+            // The lyricist outlives the flow, and may answer after the window
+            // is gone.
+            if (!self || run != self->m_run)
                 return;
             if (written.ok) {
-                submitSong(caption, written.lyricsRomaji, language, sung, written.titleRomaji, written.titleJa,
-                           written.titleEn, written.lyricsJa);
+                self->submitSong(caption, written.lyricsRomaji, language, sung, written.titleRomaji,
+                                 written.titleJa, written.titleEn, written.lyricsJa);
             } else {
-                submitSong(caption, QString(), language, sung, {}, {}, {}, {});
+                self->submitSong(caption, QString(), language, sung, {}, {}, {}, {});
             }
         });
         return;
@@ -826,6 +830,16 @@ Flow::Track Flow::trackOf(const QString &path) const {
     track.titleEn = data.titleEn;
     track.titleJa = data.titleJa;
     track.genre = data.genre;
+    // A file from before its sidecar, in a genre's own folder, belongs to
+    // that genre all the same.
+    if (track.genre.isEmpty()) {
+        const QString folderName = QFileInfo(path).dir().dirName();
+        for (const QString &id : Genres::ids())
+            if (QString::compare(folderName, Genres::name(id), Qt::CaseInsensitive) == 0) {
+                track.genre = id;
+                break;
+            }
+    }
     track.lyrics = data.lyrics;
     track.lyricsJa = data.lyricsJa;
     track.vocalLanguage = data.vocalLanguage;
@@ -967,10 +981,14 @@ void Flow::maybeTranslate(const Track &track) {
     const int run = m_run;
     const QString path = track.path;
     const QString title = track.title;
+    QPointer<Flow> self(this);
     m_lyricist->translateTitle(title, language,
-                               [this, run, path, title](const Lyricist::Translation &translation) {
-        m_translating.remove(path);
-        if (run != m_run || !translation.ok)
+                               [self, run, path, title](const Lyricist::Translation &translation) {
+        // The lyricist outlives the flow, and may answer after the window is gone.
+        if (!self)
+            return;
+        self->m_translating.remove(path);
+        if (run != self->m_run || !translation.ok)
             return;
         QJsonObject patch;
         if (!translation.titleEn.isEmpty())
@@ -989,15 +1007,15 @@ void Flow::maybeTranslate(const Track &track) {
         if (patch.isEmpty())
             return;
         Sidecar::updateFields(path, patch);
-        if (m_current.path != path)
+        if (self->m_current.path != path)
             return;
         if (patch.contains("title"))
-            m_current.title = patch.value("title").toString();
+            self->m_current.title = patch.value("title").toString();
         if (patch.contains("title_en"))
-            m_current.titleEn = patch.value("title_en").toString();
+            self->m_current.titleEn = patch.value("title_en").toString();
         if (patch.contains("title_ja"))
-            m_current.titleJa = patch.value("title_ja").toString();
-        emit changed();
+            self->m_current.titleJa = patch.value("title_ja").toString();
+        emit self->changed();
     });
 }
 
@@ -1193,7 +1211,7 @@ void Flow::saveRegenerated(const QString &source, const QJsonObject &recipe, con
     // none of them has.
     QString name = fileName(QDateTime::currentDateTime(), bpm, key, original.sung);
     for (int copy = 2; QFile::exists(tunes + "/" + name); ++copy)
-        name = name.section('.', 0, -2) + QString("_%1.mp3").arg(copy);
+        name = name.section('.', 0, -2).section('_', 0, 0) + QString("_%1.mp3").arg(copy);
     const QString path = tunes + "/" + name;
     const QByteArray named = titled(sound, original.title);
     QSaveFile file(path);
@@ -1224,6 +1242,7 @@ void Flow::saveRegenerated(const QString &source, const QJsonObject &recipe, con
             return;
         track.wave = ok ? wave : QVariantList();
         m_current = track;
+        ++m_number;
         m_error.clear();
         emit changed();
         maybeTranslate(m_current);

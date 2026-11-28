@@ -2179,6 +2179,38 @@ private slots:
         QCOMPARE(after.recipe.value("audio_codes").toString(), QString("keep"));
     }
 
+    void aJPopTuneWithoutASidecarIsTranslatedFromAPlaylist() {
+        QTemporaryDir dir;
+        FakeLlm llm;
+        llm.titleContent = QStringLiteral(
+            "{\"title_romaji\":\"Yozora no Basu\",\"title_ja\":\"夜空のバス\",\"title_en\":\"The Night Bus\"}");
+        Lyricist lyricist({llm.origin(), {}, {}});
+        engineWith(dir.path(), "inactive", "http://127.0.0.1:9");
+        Models models(dir.path(), dir.path() + "/key", fakeEngine(dir.path()));
+        const QString music = dir.path() + "/music";
+        Playlists playlists(music);
+        // The folder is the only clue to the tune's genre: it was made before
+        // sidecars were, and has none.
+        QVERIFY(QDir().mkpath(music + "/J-Pop"));
+        const QString path = music + "/J-Pop/Yozora no Basu.mp3";
+        QVERIFY(write(path, m_tone));
+        QVERIFY(!QFile::exists(Sidecar::pathFor(path)));
+        const QString id = playlists.create("Existing");
+        QVERIFY(playlists.addTrack(id, path));
+
+        Flow flow(&models, music, nullptr, &playlists, &lyricist);
+        flow.playPlaylist(id);
+        QTRY_COMPARE_WITH_TIMEOUT(flow.trackPath(), path, 10000);
+        QCOMPARE(flow.title(), QString("Yozora no Basu"));
+        // Its folder says it's J-Pop, so its English is fetched even though
+        // its name is in Latin letters, and kept in a sidecar it didn't have.
+        QTRY_COMPARE_WITH_TIMEOUT(flow.titleEn(), QString("The Night Bus"), 10000);
+        QCOMPARE(llm.count("POST /v1/chat/completions"), 1);
+        const Sidecar::Data after = Sidecar::read(path);
+        QCOMPARE(after.titleEn, QString("The Night Bus"));
+        QVERIFY(after.recipe.isEmpty());
+    }
+
     void aTitleWithNothingToTranslateIsNotSent() {
         QTemporaryDir dir;
         FakeLlm llm;
@@ -2233,6 +2265,7 @@ private slots:
         const QString first = flow.trackPath();
         const int songs = server.count("POST /lm");
         const int renders = server.count("POST /synth");
+        const int number = flow.number();
         QVERIFY(flow.hasRecipe());
 
         // Exactly again: the saved recipe goes straight to be rendered, with
@@ -2241,6 +2274,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(flow.trackPath() != first, 10000);
         QCOMPARE(server.count("POST /lm"), songs);
         QCOMPARE(server.count("POST /synth"), renders + 1);
+        QCOMPARE(flow.number(), number + 1);
         const QJsonObject exact = server.bodies[server.requests.lastIndexOf("POST /synth")];
         QCOMPARE(exact.value("audio_codes").toString(), QString("1,2,3"));
         const QString exactPath = flow.trackPath();
@@ -2248,12 +2282,21 @@ private slots:
         QCOMPARE(QFileInfo(exactPath).absolutePath(), flow.folder("lofi"));
         QVERIFY(Sidecar::read(exactPath).hasRecipe());
 
+        // Again in the same breath: the name counts up, rather than piling
+        // one copy suffix on another.
+        flow.regenerate(true);
+        QTRY_VERIFY_WITH_TIMEOUT(flow.trackPath() != exactPath, 10000);
+        QCOMPARE(flow.number(), number + 2);
+        const QString repeated = QFileInfo(flow.trackPath()).fileName();
+        QVERIFY2(!repeated.contains(QRegularExpression("_\\d+_\\d+\\.mp3$")), qPrintable(repeated));
+        const QString repeatedPath = flow.trackPath();
+
         // A variation: its words and language go back to be written again,
         // and the new song is rendered.
         const int songsNow = server.count("POST /lm");
         const int rendersNow = server.count("POST /synth");
         flow.regenerate(false);
-        QTRY_VERIFY_WITH_TIMEOUT(flow.trackPath() != exactPath, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(flow.trackPath() != repeatedPath, 10000);
         QCOMPARE(server.count("POST /lm"), songsNow + 1);
         QCOMPARE(server.count("POST /synth"), rendersNow + 1);
         const QJsonObject varied = server.bodies[server.requests.lastIndexOf("POST /lm")];

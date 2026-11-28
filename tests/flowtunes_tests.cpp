@@ -1236,6 +1236,8 @@ private slots:
             QVERIFY2(item(picker, "genre-" + id), qPrintable(id));
             QVERIFY2(!names.value(id).toString().isEmpty(), qPrintable(id));
         }
+        // The J-Pop tile is called what the genre is called.
+        QCOMPARE(names.value("jpop").toString(), QString("J-Pop"));
 
         // The arrows move between them, and Enter plays the one they're on.
         QCOMPARE(window->property("chosen").toInt(), 0);
@@ -1245,7 +1247,7 @@ private slots:
         QTest::keyClick(window, Qt::Key_Left);
         QTest::keyClick(window, Qt::Key_Up);
         QTest::keyClick(window, Qt::Key_Left);
-        QCOMPARE(window->property("chosen").toInt(), 11);
+        QCOMPARE(window->property("chosen").toInt(), backend.flow()->genres().length() - 1);
         QTest::keyClick(window, Qt::Key_Right);
         QTest::keyClick(window, Qt::Key_Right);
         QTest::keyClick(window, Qt::Key_Return);

@@ -29,8 +29,11 @@
 #include "backend.h"
 #include "flow.h"
 #include "genres.h"
+#include "lyricist.h"
 #include "models.h"
 #include "mpris.h"
+#include "playlists.h"
+#include "sidecar.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -193,6 +196,8 @@ struct FakeServer : QObject {
     QHash<QString, bool> worded;
     int jobs = 0;
     QHash<QString, QString> kinds;
+    // What each job was asked, to answer a song with the words it was given.
+    QHash<QString, QJsonObject> asked;
 
     FakeServer() {
         server.listen(QHostAddress::LocalHost);
@@ -230,6 +235,7 @@ struct FakeServer : QObject {
         if (method == "POST" && (path == "/lm" || path == "/synth")) {
             const QString id = QString::number(++jobs);
             kinds[id] = path;
+            asked[id] = bodies.last();
             // Left without lyrics, it's the model that writes them.
             worded[id] = path == "/lm" && bodies.last().value("lyrics").toString().isEmpty() && shy-- <= 0;
             return "{\"id\":\"" + id.toLatin1() + "\"}";
@@ -241,14 +247,93 @@ struct FakeServer : QObject {
             return broken ? "{\"status\":\"failed\"}" : held ? "{\"status\":\"running\"}" : "{\"status\":\"done\"}";
         if (worded.value(id))
             return QJsonDocument(QJsonArray{QJsonObject{{"caption", "written out"}, {"lyrics", "[Verse]\nLa la la\nOh la la\n[Chorus]\nLa"},
-                                                        {"bpm", 88}, {"keyscale", "C minor"}, {"audio_codes", "1,2,3"}}}).toJson();
-        if (kinds.value(id) == "/lm")
+                                                        {"bpm", 88}, {"keyscale", "C minor"}, {"audio_codes", "1,2,3"}, {"seed", 42}}}).toJson();
+        if (kinds.value(id) == "/lm") {
+            // Words handed to it are sung as they are.
+            const QString lyrics = asked.value(id).value("lyrics").toString();
+            const int bpm = asked.value(id).value("bpm").toInt();
+            if (!lyrics.isEmpty())
+                return QJsonDocument(QJsonArray{QJsonObject{{"caption", "written out"}, {"lyrics", lyrics},
+                                                            {"bpm", bpm > 0 ? bpm : 88}, {"keyscale", "C minor"},
+                                                            {"audio_codes", "1,2,3"}, {"seed", 42}}}).toJson();
             return R"([{"caption":"written out","lyrics":"[Instrumental]","bpm":88,"keyscale":"C minor","audio_codes":"1,2,3"}])";
+        }
         return "--ace-batch-boundary\r\nContent-Type: audio/mpeg\r\n\r\n" + sound + "\r\n--ace-batch-boundary--\r\n";
     }
 
     int count(const QString &request) const { return requests.count(request); }
     QString origin() const { return QString("http://127.0.0.1:%1").arg(server.serverPort()); }
+};
+
+// A model on this machine that writes words and translations: it speaks the
+// OpenAI-compatible chat completions a local llama-server serves, and answers
+// each question with the song or the title it was asked for.
+struct FakeLlm : QObject {
+    QTcpServer server;
+    QStringList requests;
+    QList<QJsonObject> bodies;
+    // A song with words enough to be sung, and its names.
+    QString songContent = QStringLiteral(
+        "{\"title_romaji\":\"Yozora no Basu\",\"title_ja\":\"夜空のバス\",\"title_en\":\"The Night Bus\","
+        "\"lyrics_romaji\":\"[Verse 1]\\nKaze ga fuku\\nMachi no akari\\n[Chorus]\\nYozora no basu\\nBoku o nosete\","
+        "\"lyrics_ja\":\"[Verse 1]\\n風が吹く\\n街の灯り\\n[Chorus]\\n夜空のバス\\n僕を乗せて\"}");
+    QString titleContent = QStringLiteral(
+        "{\"title_romaji\":\"Wasureteshimau\",\"title_ja\":\"忘れてしまおう\",\"title_en\":\"Let's Forget\"}");
+    // Answers nothing a reader can use.
+    bool broken = false;
+
+    FakeLlm() {
+        server.listen(QHostAddress::LocalHost);
+        connect(&server, &QTcpServer::newConnection, this, [this] {
+            while (QTcpSocket *socket = server.nextPendingConnection()) {
+                auto buffer = std::make_shared<QByteArray>();
+                connect(socket, &QTcpSocket::readyRead, socket, [this, socket, buffer] {
+                    *buffer += socket->readAll();
+                    const qsizetype end = buffer->indexOf("\r\n\r\n");
+                    if (end < 0)
+                        return;
+                    const QList<QByteArray> head = buffer->left(end).split('\n');
+                    qsizetype length = 0;
+                    for (const QByteArray &line : head)
+                        if (line.toLower().startsWith("content-length:"))
+                            length = line.mid(15).trimmed().toLongLong();
+                    if (buffer->size() < end + 4 + length)
+                        return;
+                    const QList<QByteArray> request = head.first().split(' ');
+                    requests << request.value(0) + " " + request.value(1);
+                    bodies << QJsonDocument::fromJson(buffer->mid(end + 4, length)).object();
+                    const QByteArray body = answer();
+                    socket->write("HTTP/1.1 200 OK\r\nContent-Length: " + QByteArray::number(body.size())
+                                  + "\r\nConnection: close\r\n\r\n" + body);
+                    socket->disconnectFromHost();
+                    buffer->clear();
+                });
+                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            }
+        });
+    }
+
+    QByteArray answer() {
+        // Which question it is, by what was asked of it: a name to translate,
+        // or a whole song to write.
+        const QJsonArray messages = bodies.last().value("messages").toArray();
+        const QString asked = messages.size() > 1 ? messages.at(1).toObject().value("content").toString() : QString();
+        QString content;
+        if (!broken)
+            content = asked.trimmed().startsWith("Title:") ? titleContent : songContent;
+        else
+            content = "not a word";
+        const QJsonObject envelope{
+            {"id", "local"},
+            {"object", "chat.completion"},
+            {"choices", QJsonArray{QJsonObject{{"index", 0},
+                                               {"message", QJsonObject{{"role", "assistant"}, {"content", content}}},
+                                               {"finish_reason", "stop"}}}}};
+        return QJsonDocument(envelope).toJson();
+    }
+
+    int count(const QString &request) const { return requests.count(request); }
+    QString origin() const { return QString("http://127.0.0.1:%1/v1").arg(server.serverPort()); }
 };
 
 // An engine state folder with one music model in `unit` at `origin`, and a key.
@@ -1206,7 +1291,7 @@ private slots:
         FakeServer server;
         server.sound = m_tone;
         engineWith(dir.path() + "/engine-state", "active", server.origin());
-        Backend backend({dir.path() + "/engine-state", dir.path() + "/engine-state/key", fakeEngine(dir.path()), dir.path() + "/music", {}});
+        Backend backend({dir.path() + "/engine-state", dir.path() + "/engine-state/key", fakeEngine(dir.path()), dir.path() + "/music", {}, {}, {}, {}});
 
         QQmlApplicationEngine engine;
         QStringList warnings;
@@ -1433,7 +1518,7 @@ private slots:
             {"qwen", running("text", "Qwen", 40)}, {"flux", running("image", "FLUX", 11)}}}}).toJson());
         write(state + "/list.json", R"([{"id":"ace","kind":"music","available":true,"installed":true,"memory_gib":8,"download_gib":7.5}])");
         write(dir.path() + "/meminfo", "MemTotal: 67108864 kB\nMemAvailable: 3145728 kB\n");
-        Backend backend({state, state + "/key", fakeEngine(dir.path()), dir.path() + "/music", dir.path() + "/meminfo"});
+        Backend backend({state, state + "/key", fakeEngine(dir.path()), dir.path() + "/music", dir.path() + "/meminfo", {}, {}, {}});
 
         QQmlApplicationEngine engine;
         QStringList warnings;
@@ -1493,7 +1578,7 @@ private slots:
         QDir().mkpath(state);
         write(state + "/status.json", "{\"models\":{}}");
         write(state + "/list.json", R"([{"id":"ace-step","kind":"music","name":"ACE-Step 1.5 Turbo","available":true}])");
-        Backend backend({state, state + "/key", fakeEngine(dir.path()), dir.path() + "/music", {}});
+        Backend backend({state, state + "/key", fakeEngine(dir.path()), dir.path() + "/music", {}, {}, {}, {}});
         // As `flowtunes jazz` starts it.
         backend.setInitialGenre("jazz");
 
@@ -1604,7 +1689,7 @@ private slots:
         Translator translator(dir.path() + "/language");
         QCoreApplication::installTranslator(&translator);
         Theme theme(dir.path());
-        Backend backend({state, state + "/key", fakeEngine(dir.path()), dir.path() + "/music2", {}});
+        Backend backend({state, state + "/key", fakeEngine(dir.path()), dir.path() + "/music2", {}, {}, {}, {}});
         QQmlApplicationEngine engine;
         QStringList warnings;
         connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
@@ -1642,7 +1727,7 @@ private slots:
             {"id":"ace-step","kind":"music","vocals":true,"vendor":"ace-step","name":"ACE-Step 1.5 Turbo","available":true,"best":true,"download_gib":7.57,"memory_gib":8},
             {"id":"sa3-medium","kind":"music","vocals":false,"vendor":"stability","name":"Stable Audio 3 Medium","available":true,"download_gib":2.56,"memory_gib":4}
         ])");
-        Backend backend({state, state + "/key", fakeEngine(dir.path()), dir.path() + "/music", {}});
+        Backend backend({state, state + "/key", fakeEngine(dir.path()), dir.path() + "/music", {}, {}, {}, {}});
         QCOMPARE(backend.models()->offers().size(), 2);
         QCOMPARE(backend.models()->offers().first().toMap().value("id").toString(), QString("ace-step"));
 
@@ -1677,6 +1762,587 @@ private slots:
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
+    }
+
+    void aPlaylistPlaysItsTunesWithoutTheMusicModel() {
+        QTemporaryDir dir;
+        FakeServer server;
+        server.sound = m_tone;
+        // The model is set up but stopped: a playlist needs none of it.
+        engineWith(dir.path(), "inactive", server.origin());
+        Models models(dir.path(), dir.path() + "/key", fakeEngine(dir.path()));
+        const QString music = dir.path() + "/music";
+        Playlists playlists(music);
+        QVERIFY(QDir().mkpath(music + "/J-Pop"));
+        const QString first = music + "/J-Pop/night.mp3";
+        const QString second = music + "/J-Pop/rain.mp3";
+        QVERIFY(write(first, m_tone));
+        QVERIFY(write(second, m_tone));
+        const QString id = playlists.create("Late Night");
+        QVERIFY(!id.isEmpty());
+        QVERIFY(playlists.addTrack(id, first, "Night"));
+        QVERIFY(playlists.addTrack(id, second, "Rain"));
+
+        Flow flow(&models, music, nullptr, &playlists, nullptr);
+        flow.playPlaylist(id);
+        QVERIFY(flow.inPlaylist());
+        QVERIFY(flow.active());
+        QVERIFY(flow.genre().isEmpty());
+        QCOMPARE(flow.playlistId(), id);
+        QCOMPARE(flow.playlistName(), QString("Late Night"));
+        QCOMPARE(flow.playlistCount(), 2);
+        QCOMPARE(flow.playlistIndex(), 0);
+        // Back is always there in a playlist, even before its first tune is read.
+        QVERIFY(flow.canGoPrevious());
+        QTRY_VERIFY_WITH_TIMEOUT(!flow.track().isEmpty(), 10000);
+        QCOMPARE(flow.playlistIndex(), 1);
+        QCOMPARE(flow.trackPath(), first);
+        // A file of the user's own with no name of its own is shown by its name.
+        QCOMPARE(flow.title(), QString("night"));
+        QCOMPARE(flow.wave().size(), Flow::waveBars);
+        QCOMPARE(flow.track().toLocalFile(), first);
+        QVERIFY(flow.canGoPrevious());
+        QVERIFY(flow.error().isEmpty());
+        // The window reads them as the flow's own.
+        QCOMPARE(flow.property("active").toBool(), true);
+        QCOMPARE(flow.property("playlistId").toString(), id);
+        QCOMPARE(flow.property("playlistName").toString(), QString("Late Night"));
+        QCOMPARE(flow.property("inPlaylist").toBool(), true);
+        QCOMPARE(flow.property("playlistIndex").toInt(), 1);
+        QCOMPARE(flow.property("playlistCount").toInt(), 2);
+        QCOMPARE(flow.property("trackPath").toString(), first);
+        QCOMPARE(flow.property("canGoPrevious").toBool(), true);
+        QCOMPARE(flow.property("hasRecipe").toBool(), false);
+        QCOMPARE(flow.property("titleEn").toString(), QString());
+        QCOMPARE(flow.property("titleJa").toString(), QString());
+        // Nothing was asked of the model, and none was started.
+        QVERIFY(server.requests.isEmpty());
+        QVERIFY(!QFile::exists(dir.path() + "/asked"));
+    }
+
+    void aPlaylistWrapsBothWaysAndSkipsWhatCannotBePlayed() {
+        QTemporaryDir dir;
+        FakeServer server;
+        server.sound = m_tone;
+        engineWith(dir.path(), "inactive", server.origin());
+        Models models(dir.path(), dir.path() + "/key", fakeEngine(dir.path()));
+        const QString music = dir.path() + "/music";
+        Playlists playlists(music);
+        QVERIFY(QDir().mkpath(music + "/Mix"));
+        const QString first = music + "/Mix/one.mp3";
+        const QString broken = music + "/Mix/broken.mp3";
+        const QString missing = music + "/Mix/gone.mp3";
+        const QString last = music + "/Mix/two.mp3";
+        QVERIFY(write(first, m_tone));
+        QVERIFY(write(broken, "words, not sound"));
+        QVERIFY(write(last, m_tone));
+        const QString id = playlists.create("Road");
+        QVERIFY(playlists.addTrack(id, first));
+        QVERIFY(playlists.addTrack(id, broken));
+        QVERIFY(playlists.addTrack(id, missing));
+        QVERIFY(playlists.addTrack(id, last));
+
+        Flow flow(&models, music, nullptr, &playlists, nullptr);
+        flow.playPlaylist(id);
+        QTRY_VERIFY_WITH_TIMEOUT(!flow.track().isEmpty(), 10000);
+        QCOMPARE(flow.trackPath(), first);
+        QCOMPARE(flow.playlistIndex(), 1);
+
+        // A file with no sound and a file that's gone are passed over.
+        flow.next();
+        QTRY_COMPARE_WITH_TIMEOUT(flow.trackPath(), last, 10000);
+        QCOMPARE(flow.playlistIndex(), 4);
+        // The end goes on to the start, and the start back to the end.
+        flow.next();
+        QTRY_COMPARE_WITH_TIMEOUT(flow.trackPath(), first, 10000);
+        QCOMPARE(flow.playlistIndex(), 1);
+        flow.previous();
+        QTRY_COMPARE_WITH_TIMEOUT(flow.trackPath(), last, 10000);
+        QCOMPARE(flow.playlistIndex(), 4);
+        QVERIFY(flow.error().isEmpty());
+        QVERIFY(server.requests.isEmpty());
+    }
+
+    void anEmptyOrUnplayablePlaylistSaysSo() {
+        QTemporaryDir dir;
+        FakeServer server;
+        server.sound = m_tone;
+        engineWith(dir.path(), "inactive", server.origin());
+        Models models(dir.path(), dir.path() + "/key", fakeEngine(dir.path()));
+        const QString music = dir.path() + "/music";
+        Playlists playlists(music);
+        QVERIFY(QDir().mkpath(music + "/Mix"));
+
+        Flow flow(&models, music, nullptr, &playlists, nullptr);
+        const QString empty = playlists.create("Empty");
+        QVERIFY(!empty.isEmpty());
+        flow.playPlaylist(empty);
+        QVERIFY(flow.inPlaylist());
+        QCOMPARE(flow.playlistName(), QString("Empty"));
+        QCOMPARE(flow.playlistCount(), 0);
+        QCOMPARE(flow.playlistIndex(), 0);
+        QCOMPARE(flow.error(), QString("The playlist is empty"));
+        QVERIFY(flow.track().isEmpty());
+
+        // A playlist whose every tune can't be read says so, rather than
+        // wait on one that will never play.
+        const QString gone = playlists.create("Gone");
+        QVERIFY(playlists.addTrack(gone, music + "/Mix/gone.mp3"));
+        flow.playPlaylist(gone);
+        QTRY_COMPARE_WITH_TIMEOUT(flow.error(), QString("None of the tunes in this playlist could be played"), 10000);
+        QVERIFY(flow.track().isEmpty());
+        QCOMPARE(flow.playlistIndex(), 0);
+        QVERIFY(server.requests.isEmpty());
+
+        // Stopping drops the playlist cleanly.
+        flow.stop();
+        QVERIFY(!flow.active());
+        QVERIFY(!flow.inPlaylist());
+        QVERIFY(flow.error().isEmpty());
+    }
+
+    void aPlaylistGivesWayToAGenreAndBack() {
+        QTemporaryDir dir;
+        FakeServer server;
+        server.sound = m_tone;
+        engineWith(dir.path(), "active", server.origin());
+        Models models(dir.path(), dir.path() + "/key", fakeEngine(dir.path()));
+        const QString music = dir.path() + "/music";
+        Playlists playlists(music);
+        QVERIFY(QDir().mkpath(music + "/Mine"));
+        const QString tune = music + "/Mine/one.mp3";
+        QVERIFY(write(tune, m_tone));
+        const QString id = playlists.create("Mix");
+        QVERIFY(playlists.addTrack(id, tune));
+
+        Flow flow(&models, music, nullptr, &playlists, nullptr);
+        flow.playPlaylist(id);
+        QTRY_COMPARE_WITH_TIMEOUT(flow.trackPath(), tune, 10000);
+
+        // A genre takes over from the playlist, whole.
+        flow.play("jazz");
+        QCOMPARE(flow.genre(), QString("jazz"));
+        QVERIFY(!flow.inPlaylist());
+        QVERIFY(flow.playlistId().isEmpty());
+        QVERIFY(flow.playlistName().isEmpty());
+        QCOMPARE(flow.playlistCount(), 0);
+        QTRY_VERIFY_WITH_TIMEOUT(!flow.track().isEmpty() && flow.trackPath() != tune, 10000);
+        QVERIFY(flow.hasRecipe());
+
+        // And the playlist takes over from the genre, since it needs no model.
+        flow.playPlaylist(id);
+        QVERIFY(flow.genre().isEmpty());
+        QVERIFY(flow.inPlaylist());
+        QCOMPARE(flow.playlistName(), QString("Mix"));
+        QTRY_COMPARE_WITH_TIMEOUT(flow.trackPath(), tune, 10000);
+        QCOMPARE(flow.playlistIndex(), 1);
+    }
+
+    void aPlaylistsChangesAreFollowedWhileItPlays() {
+        QTemporaryDir dir;
+        FakeServer server;
+        server.sound = m_tone;
+        engineWith(dir.path(), "inactive", server.origin());
+        Models models(dir.path(), dir.path() + "/key", fakeEngine(dir.path()));
+        const QString music = dir.path() + "/music";
+        Playlists playlists(music);
+        QVERIFY(QDir().mkpath(music + "/Mine"));
+        const QString first = music + "/Mine/one.mp3";
+        const QString second = music + "/Mine/two.mp3";
+        QVERIFY(write(first, m_tone));
+        QVERIFY(write(second, m_tone));
+        const QString id = playlists.create("Mix");
+        QVERIFY(playlists.addTrack(id, first));
+
+        Flow flow(&models, music, nullptr, &playlists, nullptr);
+        flow.playPlaylist(id);
+        QTRY_COMPARE_WITH_TIMEOUT(flow.trackPath(), first, 10000);
+        QCOMPARE(flow.playlistCount(), 1);
+
+        // A tune added under the flow is counted, and the one playing stays.
+        QVERIFY(playlists.addTrack(id, second));
+        QTRY_COMPARE(flow.playlistCount(), 2);
+        QCOMPARE(flow.trackPath(), first);
+        QCOMPARE(flow.playlistIndex(), 1);
+        QVERIFY(flow.inPlaylist());
+
+        // A playlist deleted under the flow leaves the tune playing, with
+        // no playlist claiming it.
+        QVERIFY(playlists.remove(id));
+        QTRY_VERIFY(!flow.inPlaylist());
+        QVERIFY(flow.playlistId().isEmpty());
+        QCOMPARE(flow.trackPath(), first);
+        QVERIFY(flow.track().isValid());
+    }
+
+    void everyMadeTuneKeepsItsRecipeBesideIt() {
+        QTemporaryDir dir;
+        FakeServer server;
+        server.sound = m_tone;
+        engineWith(dir.path(), "active", server.origin());
+        Models models(dir.path(), dir.path() + "/key", fakeEngine(dir.path()));
+        Flow flow(&models, dir.path() + "/music");
+        flow.setLyrics(true);
+        flow.play("techno");
+        QTRY_VERIFY_WITH_TIMEOUT(!flow.track().isEmpty(), 10000);
+        QVERIFY(flow.hasRecipe());
+        QCOMPARE(flow.trackPath(), flow.track().toLocalFile());
+        QVERIFY(QFile::exists(Sidecar::pathFor(flow.trackPath())));
+        QCOMPARE(flow.property("hasRecipe").toBool(), true);
+
+        const Sidecar::Data data = Sidecar::read(flow.trackPath());
+        QCOMPARE(data.genre, QString("techno"));
+        QCOMPARE(data.title, flow.title());
+        QCOMPARE(data.bpm, 88);
+        QCOMPARE(data.key, QString("C minor"));
+        QVERIFY(data.sung);
+        QCOMPARE(data.vocalLanguage, QString("en"));
+        QVERIFY(!data.created.isEmpty());
+        QVERIFY(data.hasRecipe());
+        QCOMPARE(data.recipe.value("audio_codes").toString(), QString("1,2,3"));
+        QCOMPARE(data.recipe.value("lyrics").toString(), QString("[Verse]\nLa la la\nOh la la\n[Chorus]\nLa"));
+    }
+
+    void aLibraryTuneIsReadFromItsSidecar() {
+        QTemporaryDir dir;
+        engineWith(dir.path(), "inactive", "http://127.0.0.1:9");
+        Models models(dir.path(), dir.path() + "/key", fakeEngine(dir.path()));
+        Flow flow(&models, dir.path() + "/music");
+        const QString path = flow.folder("jpop") + "/20260101-100000-90bpm.mp3";
+        QVERIFY(QDir().mkpath(flow.folder("jpop")));
+        QVERIFY(write(path, m_tone));
+        Sidecar::Data data;
+        data.genre = "jpop";
+        data.title = QString::fromUtf8("夜のバス");
+        data.titleJa = QString::fromUtf8("夜のバス");
+        data.titleEn = QString("The Night Bus");
+        data.bpm = 90;
+        data.key = QString("A minor");
+        data.sung = true;
+        data.vocalLanguage = "ja";
+        data.lyrics = "yozora no basu";
+        data.recipe = QJsonObject{{"audio_codes", "1,2,3"}};
+        QVERIFY(Sidecar::write(path, data));
+
+        flow.setLyrics(true);
+        flow.play("jpop");
+        QTRY_VERIFY_WITH_TIMEOUT(!flow.track().isEmpty(), 10000);
+        QCOMPARE(flow.trackPath(), path);
+        QCOMPARE(flow.title(), QString::fromUtf8("夜のバス"));
+        QCOMPARE(flow.titleJa(), QString::fromUtf8("夜のバス"));
+        QCOMPARE(flow.titleEn(), QString("The Night Bus"));
+        QCOMPARE(flow.bpm(), 90);
+        QCOMPARE(flow.key(), QString("A minor"));
+        QVERIFY(flow.hasRecipe());
+        QCOMPARE(flow.property("titleEn").toString(), QString("The Night Bus"));
+        QCOMPARE(flow.property("titleJa").toString(), QString::fromUtf8("夜のバス"));
+    }
+
+    void aJapaneseGenreIsWrittenByTheLocalLyricist() {
+        QTemporaryDir dir;
+        FakeServer server;
+        server.sound = m_tone;
+        engineWith(dir.path(), "active", server.origin());
+        Models models(dir.path(), dir.path() + "/key", fakeEngine(dir.path()));
+        FakeLlm llm;
+        Lyricist lyricist({llm.origin(), {}, {}});
+        QVERIFY(lyricist.configured());
+        Flow flow(&models, dir.path() + "/music", nullptr, nullptr, &lyricist);
+        flow.setLyrics(true);
+        flow.play("jpop");
+        QTRY_VERIFY_WITH_TIMEOUT(!flow.track().isEmpty(), 10000);
+
+        // Its names come from the language model, and its words are sung by
+        // the music model as they were handed to it.
+        QCOMPARE(flow.title(), QString("Yozora no Basu"));
+        QCOMPARE(flow.titleJa(), QString::fromUtf8("夜空のバス"));
+        QCOMPARE(flow.titleEn(), QString("The Night Bus"));
+        QVERIFY(llm.count("POST /v1/chat/completions") >= 1);
+        const QJsonObject asked = server.bodies[server.requests.indexOf("POST /lm")];
+        QCOMPARE(asked.value("lyrics").toString(),
+                 QString::fromUtf8("[Verse 1]\nKaze ga fuku\nMachi no akari\n[Chorus]\nYozora no basu\nBoku o nosete"));
+        QCOMPARE(asked.value("vocal_language").toString(), QString("ja"));
+
+        const Sidecar::Data data = Sidecar::read(flow.trackPath());
+        QCOMPARE(data.titleEn, QString("The Night Bus"));
+        QCOMPARE(data.titleJa, QString::fromUtf8("夜空のバス"));
+        QCOMPARE(data.lyricsJa, QString::fromUtf8("[Verse 1]\n風が吹く\n街の灯り\n[Chorus]\n夜空のバス\n僕を乗せて"));
+        QCOMPARE(data.vocalLanguage, QString("ja"));
+        QVERIFY(data.hasRecipe());
+    }
+
+    void theLyricistIsSkippedForSungTunesOfTheDesktopsLanguage() {
+        QTemporaryDir dir;
+        FakeServer server;
+        server.sound = m_tone;
+        engineWith(dir.path(), "active", server.origin());
+        Models models(dir.path(), dir.path() + "/key", fakeEngine(dir.path()));
+        FakeLlm llm;
+        Lyricist lyricist({llm.origin(), {}, {}});
+        QVERIFY(!lyricist.allGenres());
+        Flow flow(&models, dir.path() + "/music", nullptr, nullptr, &lyricist);
+        flow.setProperty("language", "da");
+        flow.setLyrics(true);
+        flow.play("jazz");
+        QTRY_VERIFY_WITH_TIMEOUT(!flow.track().isEmpty(), 10000);
+        // A genre of the desktop's language is left to the music model.
+        QCOMPARE(llm.requests.size(), 0);
+        const QJsonObject asked = server.bodies[server.requests.indexOf("POST /lm")];
+        QCOMPARE(asked.value("lyrics").toString(), QString());
+        QCOMPARE(asked.value("vocal_language").toString(), QString("da"));
+    }
+
+    void theLyricistWritesEveryGenreWhenAsked() {
+        QTemporaryDir dir;
+        FakeServer server;
+        server.sound = m_tone;
+        engineWith(dir.path(), "active", server.origin());
+        Models models(dir.path(), dir.path() + "/key", fakeEngine(dir.path()));
+        FakeLlm llm;
+        Lyricist lyricist({llm.origin(), {}, {}});
+        lyricist.setAllGenres(true);
+        Flow flow(&models, dir.path() + "/music", nullptr, nullptr, &lyricist);
+        flow.setLyrics(true);
+        flow.play("jazz");
+        QTRY_VERIFY_WITH_TIMEOUT(!flow.track().isEmpty(), 10000);
+        QVERIFY(llm.count("POST /v1/chat/completions") >= 1);
+        QCOMPARE(flow.title(), QString("Yozora no Basu"));
+        QCOMPARE(flow.titleEn(), QString("The Night Bus"));
+        const QJsonObject asked = server.bodies[server.requests.indexOf("POST /lm")];
+        QVERIFY(!asked.value("lyrics").toString().isEmpty());
+        QCOMPARE(asked.value("vocal_language").toString(), QString("en"));
+    }
+
+    void aFailedLyricistFallsBackToTheMusicModel() {
+        QTemporaryDir dir;
+        FakeServer server;
+        server.sound = m_tone;
+        engineWith(dir.path(), "active", server.origin());
+        Models models(dir.path(), dir.path() + "/key", fakeEngine(dir.path()));
+        // Nothing listens there: the words fail at once, and the tune is
+        // still made, by the music model's own.
+        Lyricist lyricist({QStringLiteral("http://127.0.0.1:1/v1"), {}, {}});
+        QVERIFY(lyricist.configured());
+        Flow flow(&models, dir.path() + "/music", nullptr, nullptr, &lyricist);
+        flow.setLyrics(true);
+        flow.play("jpop");
+        QTRY_VERIFY_WITH_TIMEOUT(!flow.track().isEmpty(), 10000);
+        QVERIFY(flow.error().isEmpty());
+        QCOMPARE(flow.title(), QString("La la la"));
+        QCOMPARE(flow.titleEn(), QString());
+        const QJsonObject asked = server.bodies[server.requests.indexOf("POST /lm")];
+        QCOMPARE(asked.value("lyrics").toString(), QString());
+        QCOMPARE(asked.value("vocal_language").toString(), QString("ja"));
+    }
+
+    void aJapaneseTitleIsTranslatedOnceWhenItPlays() {
+        QTemporaryDir dir;
+        FakeLlm llm;
+        Lyricist lyricist({llm.origin(), {}, {}});
+        engineWith(dir.path(), "inactive", "http://127.0.0.1:9");
+        Models models(dir.path(), dir.path() + "/key", fakeEngine(dir.path()));
+        const QString music = dir.path() + "/music";
+        Playlists playlists(music);
+        QVERIFY(QDir().mkpath(music + "/J-Pop"));
+        const QString path = music + "/J-Pop/20260101-100000-90bpm.mp3";
+        QVERIFY(write(path, m_tone));
+        const QString japanese = QString::fromUtf8("忘れてしまおう");
+        Sidecar::Data data;
+        data.genre = "jpop";
+        data.title = japanese;
+        data.titleJa = japanese;
+        data.bpm = 90;
+        data.key = QString("A minor");
+        data.sung = true;
+        data.recipe = QJsonObject{{"audio_codes", "keep"}};
+        QVERIFY(Sidecar::write(path, data));
+        const QString id = playlists.create("Late Night");
+        QVERIFY(playlists.addTrack(id, path));
+
+        Flow flow(&models, music, nullptr, &playlists, &lyricist);
+        flow.playPlaylist(id);
+        QTRY_VERIFY_WITH_TIMEOUT(!flow.track().isEmpty(), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(flow.titleEn(), QString("Let's Forget"), 10000);
+        QCOMPARE(flow.title(), QString("Wasureteshimau"));
+        QCOMPARE(flow.titleJa(), japanese);
+        // Once, and only once.
+        QCOMPARE(llm.count("POST /v1/chat/completions"), 1);
+        QTest::qWait(300);
+        QCOMPARE(llm.count("POST /v1/chat/completions"), 1);
+
+        // The sidecar keeps the translation, and the recipe it had.
+        const Sidecar::Data after = Sidecar::read(path);
+        QCOMPARE(after.titleEn, QString("Let's Forget"));
+        QCOMPARE(after.title, QString("Wasureteshimau"));
+        QCOMPARE(after.titleJa, japanese);
+        QVERIFY(after.hasRecipe());
+        QCOMPARE(after.recipe.value("audio_codes").toString(), QString("keep"));
+    }
+
+    void aTitleWithNothingToTranslateIsNotSent() {
+        QTemporaryDir dir;
+        FakeLlm llm;
+        Lyricist lyricist({llm.origin(), {}, {}});
+        engineWith(dir.path(), "inactive", "http://127.0.0.1:9");
+        Models models(dir.path(), dir.path() + "/key", fakeEngine(dir.path()));
+        const QString music = dir.path() + "/music";
+        Playlists playlists(music);
+        QVERIFY(QDir().mkpath(music + "/Mine"));
+        const QString humming = music + "/Mine/Mmm mmm mmm.mp3";
+        const QString english = music + "/Mine/night.mp3";
+        QVERIFY(write(humming, m_tone));
+        QVERIFY(write(english, m_tone));
+        Sidecar::Data data;
+        data.genre = "jpop";
+        data.title = "Mmm mmm mmm";
+        data.sung = true;
+        QVERIFY(Sidecar::write(humming, data));
+        Sidecar::Data plain;
+        plain.genre = "jazz";
+        plain.title = "Night Bus";
+        plain.sung = true;
+        QVERIFY(Sidecar::write(english, plain));
+        const QString id = playlists.create("Mix");
+        QVERIFY(playlists.addTrack(id, humming));
+        QVERIFY(playlists.addTrack(id, english));
+
+        Flow flow(&models, music, nullptr, &playlists, &lyricist);
+        flow.playPlaylist(id);
+        QTRY_COMPARE_WITH_TIMEOUT(flow.trackPath(), humming, 10000);
+        QTest::qWait(300);
+        QCOMPARE(llm.requests.size(), 0);
+        QCOMPARE(flow.titleEn(), QString());
+        flow.next();
+        QTRY_COMPARE_WITH_TIMEOUT(flow.trackPath(), english, 10000);
+        QTest::qWait(300);
+        QCOMPARE(llm.requests.size(), 0);
+        QCOMPARE(flow.titleEn(), QString());
+    }
+
+    void aSavedRecipeMakesTheTuneAgainOrAVariation() {
+        QTemporaryDir dir;
+        FakeServer server;
+        server.sound = m_tone;
+        engineWith(dir.path(), "active", server.origin());
+        Models models(dir.path(), dir.path() + "/key", fakeEngine(dir.path()));
+        Flow flow(&models, dir.path() + "/music");
+        flow.play("lofi");
+        QTRY_VERIFY_WITH_TIMEOUT(!flow.track().isEmpty() && !flow.composing(), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(server.count("POST /synth"), 3, 10000);
+
+        const QString first = flow.trackPath();
+        const int songs = server.count("POST /lm");
+        const int renders = server.count("POST /synth");
+        QVERIFY(flow.hasRecipe());
+
+        // Exactly again: the saved recipe goes straight to be rendered, with
+        // no words asked for.
+        flow.regenerate(true);
+        QTRY_VERIFY_WITH_TIMEOUT(flow.trackPath() != first, 10000);
+        QCOMPARE(server.count("POST /lm"), songs);
+        QCOMPARE(server.count("POST /synth"), renders + 1);
+        const QJsonObject exact = server.bodies[server.requests.lastIndexOf("POST /synth")];
+        QCOMPARE(exact.value("audio_codes").toString(), QString("1,2,3"));
+        const QString exactPath = flow.trackPath();
+        QVERIFY(QFile::exists(exactPath));
+        QCOMPARE(QFileInfo(exactPath).absolutePath(), flow.folder("lofi"));
+        QVERIFY(Sidecar::read(exactPath).hasRecipe());
+
+        // A variation: its words and language go back to be written again,
+        // and the new song is rendered.
+        const int songsNow = server.count("POST /lm");
+        const int rendersNow = server.count("POST /synth");
+        flow.regenerate(false);
+        QTRY_VERIFY_WITH_TIMEOUT(flow.trackPath() != exactPath, 10000);
+        QCOMPARE(server.count("POST /lm"), songsNow + 1);
+        QCOMPARE(server.count("POST /synth"), rendersNow + 1);
+        const QJsonObject varied = server.bodies[server.requests.lastIndexOf("POST /lm")];
+        QCOMPARE(varied.value("caption").toString(), QString("written out"));
+        QCOMPARE(varied.value("lyrics").toString(), QString("[Instrumental]"));
+        QCOMPARE(varied.value("vocal_language").toString(), QString("en"));
+        QCOMPARE(varied.value("duration").toInt(), Flow::trackSeconds);
+        QVERIFY(Sidecar::read(flow.trackPath()).hasRecipe());
+    }
+
+    void aTuneWithoutARecipeCannotBeMadeAgain() {
+        QTemporaryDir dir;
+        engineWith(dir.path(), "inactive", "http://127.0.0.1:9");
+        Models models(dir.path(), dir.path() + "/key", fakeEngine(dir.path()));
+        Flow flow(&models, dir.path() + "/music");
+        const QString path = dir.path() + "/music/Mine/tune.mp3";
+        QVERIFY(QDir().mkpath(dir.path() + "/music/Mine"));
+        QVERIFY(write(path, m_tone));
+        flow.regenerateTrack(path, true);
+        QCOMPARE(flow.error(), QString("This tune has no recipe, so it can't be made again"));
+        // Nothing playing, nothing to make again.
+        flow.regenerate(true);
+        QCOMPARE(flow.error(), QString("This tune has no recipe, so it can't be made again"));
+    }
+
+    void mprisNamesAPlaylistAndGoesBackInIt() {
+        QTemporaryDir dir;
+        engineWith(dir.path(), "inactive", "http://127.0.0.1:9");
+        Models models(dir.path(), dir.path() + "/key", fakeEngine(dir.path()));
+        const QString music = dir.path() + "/music";
+        Playlists playlists(music);
+        QVERIFY(QDir().mkpath(music + "/Mine"));
+        const QString first = music + "/Mine/one.mp3";
+        const QString second = music + "/Mine/two.mp3";
+        QVERIFY(write(first, m_tone));
+        QVERIFY(write(second, m_tone));
+        const QString id = playlists.create("Road Trip");
+        QVERIFY(playlists.addTrack(id, first));
+        QVERIFY(playlists.addTrack(id, second));
+
+        Flow flow(&models, music, nullptr, &playlists, nullptr);
+        Mpris mpris(&flow);
+        flow.playPlaylist(id);
+        QTRY_COMPARE_WITH_TIMEOUT(flow.trackPath(), first, 10000);
+        QCOMPARE(mpris.metadata().value("xesam:album").toString(), QString("Road Trip"));
+        QCOMPARE(flow.playlistIndex(), 1);
+
+        // Within the first few seconds, back goes to the tune before, round
+        // to the end of the playlist.
+        mpris.setDuration(10000);
+        mpris.setPosition(1000);
+        QSignalSpy seekAsked(&mpris, &Mpris::seekAsked);
+        mpris.previous();
+        QTRY_COMPARE_WITH_TIMEOUT(flow.playlistIndex(), 2, 10000);
+        QCOMPARE(flow.trackPath(), second);
+        QCOMPARE(seekAsked.size(), 0);
+
+        // Later in the tune, back starts this one over.
+        mpris.setPosition(5000);
+        mpris.previous();
+        QCOMPARE(seekAsked.size(), 1);
+        QCOMPARE(seekAsked.first().first().toLongLong(), 0);
+        QCOMPARE(flow.playlistIndex(), 2);
+    }
+
+    void backendCarriesThePlaylistsAndTheLyricist() {
+        QTemporaryDir dir;
+        FakeLlm llm;
+        engineWith(dir.path(), "inactive", "http://127.0.0.1:9");
+        Backend backend({dir.path(), dir.path() + "/key", fakeEngine(dir.path()), dir.path() + "/music",
+                         {}, llm.origin(), {}, {}});
+        QVERIFY(backend.metaObject()->indexOfProperty("playlists") >= 0);
+        QVERIFY(backend.metaObject()->indexOfProperty("lyricist") >= 0);
+        QVERIFY(backend.playlists());
+        QVERIFY(backend.lyricist());
+        QVERIFY(backend.lyricist()->configured());
+        QCOMPARE(backend.lyricist()->endpoint(), llm.origin());
+        QCOMPARE(backend.playlists()->playlistsFolder(), dir.path() + "/music/Playlists");
+
+        const QString id = backend.playlists()->create("Mix");
+        QVERIFY(!id.isEmpty());
+        const QString path = backend.flow()->folder("jazz") + "/mine.mp3";
+        QVERIFY(QDir().mkpath(backend.flow()->folder("jazz")));
+        QVERIFY(write(path, m_tone));
+        QVERIFY(backend.playlists()->addTrack(id, path));
+        backend.flow()->playPlaylist(id);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.flow()->trackPath(), path, 10000);
+        QCOMPARE(backend.flow()->playlistName(), QString("Mix"));
+        QCOMPARE(backend.mpris()->metadata().value("xesam:album").toString(), QString("Mix"));
     }
 
 private:

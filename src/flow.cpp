@@ -20,11 +20,29 @@
 #include <memory>
 
 #include "genres.h"
+#include "lyricist.h"
 #include "models.h"
+#include "playlists.h"
+#include "sidecar.h"
 
 namespace {
 
 QJsonObject parse(const QByteArray &body) { return QJsonDocument::fromJson(body).object(); }
+
+// The sound at the heart of a rendered tune: the first part of the model's
+// multipart answer, and nothing when the answer holds no sound.
+QByteArray soundOf(const QByteArray &rendered) {
+    const QByteArray boundary = "\r\n" + rendered.left(rendered.indexOf("\r\n"));
+    const qsizetype start = rendered.indexOf("\r\n\r\n") + 4;
+    if (start < 4)
+        return {};
+    const qsizetype end = rendered.indexOf(boundary, start);
+    return rendered.mid(start, end < 0 ? rendered.size() - start : end - start);
+}
+
+// A place in a list that goes round: past its end is its start, and before
+// its start its end.
+int wrapped(int index, int count) { return count > 0 ? ((index % count) + count) % count : 0; }
 
 // Keeps the app running for as long as the request it's given to is out,
 // even when its window has closed.
@@ -35,9 +53,12 @@ struct Stay : QObject {
 
 } // namespace
 
-Flow::Flow(Models *models, const QString &musicFolder, QObject *parent)
+Flow::Flow(Models *models, const QString &musicFolder, QObject *parent, Playlists *playlists,
+           Lyricist *lyricist)
     : QObject(parent),
       m_models(models),
+      m_playlists(playlists),
+      m_lyricist(lyricist),
       m_musicFolder(!musicFolder.isEmpty() ? musicFolder : QStandardPaths::writableLocation(QStandardPaths::MusicLocation)) {
     // The model's server says how a job is going only when asked.
     m_poll.setSingleShot(true);
@@ -77,6 +98,36 @@ Flow::Flow(Models *models, const QString &musicFolder, QObject *parent)
             pump();
         }
     });
+    // A playlist changing under the flow is followed: its name kept, its
+    // tunes read again, and one taken away from under the tune playing
+    // leaves that tune playing, with the playlist no longer on.
+    if (m_playlists) {
+        connect(m_playlists, &Playlists::changed, this, [this] {
+            if (!inPlaylist())
+                return;
+            const QString name = m_playlists->nameOf(m_playlistId);
+            if (name.isEmpty()) {
+                m_playlistId.clear();
+                m_playlistName.clear();
+                m_playlistPaths.clear();
+                m_playlistPos = -1;
+                ++m_playlistToken;
+                emit changed();
+                return;
+            }
+            m_playlistName = name;
+            const QString playing = m_current.path;
+            m_playlistPaths = m_playlists->trackPaths(m_playlistId);
+            if (!playing.isEmpty()) {
+                const int at = int(m_playlistPaths.indexOf(playing));
+                if (at >= 0)
+                    m_playlistPos = at;
+            }
+            if (m_playlistPos >= int(m_playlistPaths.size()))
+                m_playlistPos = int(m_playlistPaths.size()) - 1;
+            emit changed();
+        });
+    }
 }
 
 QStringList Flow::genres() const { return Genres::ids(); }
@@ -129,7 +180,7 @@ void Flow::setLyrics(bool lyrics) {
 }
 
 void Flow::stop() {
-    if (m_genre.isEmpty())
+    if (m_genre.isEmpty() && !inPlaylist())
         return;
     reset();
     m_genre.clear();
@@ -137,10 +188,44 @@ void Flow::stop() {
 }
 
 void Flow::next() {
+    if (inPlaylist()) {
+        loadPlaylist(m_playlistPos < 0 ? 0 : m_playlistPos + 1, 1);
+        return;
+    }
     if (m_genre.isEmpty())
         return;
     m_unplayed = 0;
     advance();
+}
+
+void Flow::previous() {
+    if (!inPlaylist())
+        return;
+    loadPlaylist(m_playlistPos < 0 ? -1 : m_playlistPos - 1, -1);
+}
+
+void Flow::playPlaylist(const QString &id, int startIndex) {
+    if (!m_playlists || id.isEmpty())
+        return;
+    const QString name = m_playlists->nameOf(id);
+    if (name.isEmpty())
+        return;
+    const QStringList paths = m_playlists->trackPaths(id);
+    reset();
+    m_genre.clear();
+    m_playlistId = id;
+    m_playlistName = name;
+    m_playlistPaths = paths;
+    m_playlistPos = -1;
+    emit changed();
+    // A playlist with nothing in it says so, rather than wait on a tune that
+    // will never come.
+    if (paths.isEmpty()) {
+        m_error = tr("The playlist is empty");
+        emit changed();
+        return;
+    }
+    loadPlaylist(qBound(0, startIndex, int(paths.size()) - 1), 1);
 }
 
 QString Flow::folder(const QString &genre) const { return m_musicFolder + "/" + Genres::name(genre); }
@@ -287,6 +372,10 @@ void Flow::retry() {
     m_unplayed = 0;
     m_trouble.clear();
     emit changed();
+    if (inPlaylist()) {
+        loadPlaylist(m_playlistPos < 0 ? 0 : m_playlistPos, 1);
+        return;
+    }
     if (m_current.path.isEmpty() && !m_queue.isEmpty())
         advance();
     else
@@ -296,6 +385,18 @@ void Flow::retry() {
 void Flow::playbackFailed(const QString &why) {
     if (m_current.path.isEmpty())
         return;
+    // A playlist goes on to its next tune by itself, and says so only when
+    // every one of them has failed.
+    if (inPlaylist()) {
+        if (++m_unplayed >= int(m_playlistPaths.size())) {
+            m_current = {};
+            m_error = tr("None of the tunes in this playlist could be played");
+            emit changed();
+            return;
+        }
+        loadPlaylist(m_playlistPos + 1, 1);
+        return;
+    }
     // A file that's broken or gone is one tune; three in a row is the sound itself.
     if (++m_unplayed < 3) {
         advance();
@@ -324,15 +425,12 @@ void Flow::pump(bool again) {
         return;
     // A tune made before needs no model, only its shape read.
     if (!m_library.isEmpty()) {
-        Track track;
-        track.path = m_library.takeFirst();
-        const QString name = QFileInfo(track.path).fileName();
-        track.bpm = bpmOf(name);
-        track.key = keyOf(name);
+        const QString path = m_library.takeFirst();
+        Track track = trackOf(path);
+        track.genre = m_genre;
         // One without a name of its own is named for its file, the same every time.
-        track.title = titleOf(track.path);
         if (track.title.isEmpty()) {
-            QRandomGenerator named(quint32(qHash(name, 0)));
+            QRandomGenerator named(quint32(qHash(QFileInfo(path).fileName(), 0)));
             track.title = Genres::title(m_genre, named);
         }
         m_filling = true;
@@ -365,6 +463,7 @@ void Flow::compose() {
     if (!m_models->vocals()) {
         Track track;
         track.made = true;
+        track.genre = m_genre;
         track.title = Genres::title(m_genre, *QRandomGenerator::global());
         render(track, {{"caption", Genres::caption(m_genre, *QRandomGenerator::global(), false)}, {"duration", trackSeconds}}, false);
         return;
@@ -374,13 +473,39 @@ void Flow::compose() {
     // Left without lyrics it writes its own, in the language asked for.
     const bool sung = effectiveLyrics();
     // A genre of a language of its own is sung in it, whatever the desktop says.
-    QString language = Genres::language(m_genre);
+    const QString ownLanguage = Genres::language(m_genre);
+    QString language = ownLanguage;
     if (language.isEmpty())
         language = m_language.isEmpty() ? QString("en") : m_language.section('-', 0, 0);
-    submit("/lm", {{"caption", Genres::caption(m_genre, *QRandomGenerator::global(), sung)},
-                   {"lyrics", sung ? "" : "[Instrumental]"}, {"duration", trackSeconds},
-                   {"vocal_language", language}},
-           [this, sung](const QByteArray &written) {
+    const QString caption = Genres::caption(m_genre, *QRandomGenerator::global(), sung);
+    // A song in a language that isn't the desktop's is written by this
+    // machine's own language model first, for real words and their names;
+    // when it can't, the music model writes them instead, with nothing said.
+    if (sung && m_lyricist && m_lyricist->enabled() && m_lyricist->configured()
+        && (!ownLanguage.isEmpty() || m_lyricist->allGenres())) {
+        const int run = m_run;
+        m_lyricist->compose(Genres::name(m_genre), caption, language,
+                            [this, run, caption, language, sung](const Lyricist::Written &written) {
+            if (run != m_run)
+                return;
+            if (written.ok) {
+                submitSong(caption, written.lyricsRomaji, language, sung, written.titleRomaji, written.titleJa,
+                           written.titleEn, written.lyricsJa);
+            } else {
+                submitSong(caption, QString(), language, sung, {}, {}, {}, {});
+            }
+        });
+        return;
+    }
+    submitSong(caption, QString(), language, sung, {}, {}, {}, {});
+}
+
+void Flow::submitSong(const QString &caption, const QString &lyrics, const QString &language, bool sung,
+                      const QString &titleRomaji, const QString &titleJa, const QString &titleEn,
+                      const QString &lyricsJa) {
+    submit("/lm", {{"caption", caption}, {"lyrics", sung ? lyrics : QString("[Instrumental]")},
+                   {"duration", trackSeconds}, {"vocal_language", language}},
+           [this, sung, titleRomaji, titleJa, titleEn, lyricsJa, language](const QByteArray &written) {
         const QJsonObject song = QJsonDocument::fromJson(written).array().first().toObject();
         if (song.isEmpty()) {
             fail(tr("The tune couldn't be made"));
@@ -398,22 +523,29 @@ void Flow::compose() {
         m_unsung = 0;
         Track track;
         track.made = true;
+        track.genre = m_genre;
         track.bpm = song.value("bpm").toInt();
         track.key = song.value("keyscale").toString();
-        track.title = sung ? hookOf(song.value("lyrics").toString()) : QString();
+        track.lyrics = song.value("lyrics").toString();
+        track.lyricsJa = lyricsJa;
+        track.vocalLanguage = language;
+        track.sung = sung;
+        track.recipe = song;
+        track.hasRecipe = song.contains("audio_codes");
+        track.title = !titleRomaji.isEmpty() ? titleRomaji : (sung ? hookOf(track.lyrics) : QString());
         if (track.title.isEmpty())
             track.title = Genres::title(m_genre, *QRandomGenerator::global());
+        track.titleJa = titleJa;
+        track.titleEn = titleEn;
         render(track, song, sung);
     });
 }
 
 void Flow::render(Track track, const QJsonObject &body, bool sung) {
-    submit("/synth", body, [this, track, sung](const QByteArray &rendered) mutable {
+    submit("/synth", body, [this, track, body, sung](const QByteArray &rendered) mutable {
         // Parts between lines of a boundary, which the first line is:
         // the MP3 is the first part's body.
-        const QByteArray boundary = "\r\n" + rendered.left(rendered.indexOf("\r\n"));
-        const qsizetype start = rendered.indexOf("\r\n\r\n") + 4;
-        const QByteArray sound = start < 4 ? QByteArray() : rendered.mid(start, rendered.indexOf(boundary, start) - start);
+        const QByteArray sound = soundOf(rendered);
         if (sound.isEmpty()) {
             fail(tr("The tune couldn't be made"));
             return;
@@ -432,6 +564,27 @@ void Flow::render(Track track, const QJsonObject &body, bool sung) {
             fail(tr("Couldn't save the tune in %1").arg(tunes));
             return;
         }
+        // What made the tune is kept beside it, whole, so it can be made
+        // again exactly without a model guessing at it.
+        Sidecar::Data data;
+        data.genre = m_genre;
+        data.title = track.title;
+        data.titleJa = track.titleJa;
+        data.titleEn = track.titleEn;
+        data.bpm = track.bpm;
+        data.key = track.key;
+        data.sung = sung;
+        data.vocalLanguage = track.vocalLanguage;
+        data.lyrics = track.lyrics;
+        data.lyricsJa = track.lyricsJa;
+        data.created = QDateTime::currentDateTime().toString(Qt::ISODate);
+        data.recipe = body;
+        if (!Sidecar::write(track.path, data)) {
+            fail(tr("Couldn't save the tune in %1").arg(tunes));
+            return;
+        }
+        track.hasRecipe = body.contains("audio_codes");
+        track.recipe = body;
         shape(track);
     });
 }
@@ -600,6 +753,10 @@ void Flow::advance() {
         m_error = m_trouble;
     }
     emit changed();
+    // A tune from a language of its own gets its English under it once it
+    // plays, from the model on this machine, without holding up the music.
+    if (!m_current.path.isEmpty())
+        maybeTranslate(m_current);
     pump();
 }
 
@@ -650,4 +807,425 @@ void Flow::reset() {
     m_filling = false;
     m_asked = false;
     m_error.clear();
+    m_playlistId.clear();
+    m_playlistName.clear();
+    m_playlistPaths.clear();
+    m_playlistPos = -1;
+    ++m_playlistToken;
+    m_translating.clear();
+}
+
+Flow::Track Flow::trackOf(const QString &path) const {
+    Track track;
+    track.path = path;
+    const QString name = QFileInfo(path).fileName();
+    const Sidecar::Data data = Sidecar::read(path);
+    track.bpm = data.bpm > 0 ? data.bpm : bpmOf(name);
+    track.key = !data.key.isEmpty() ? data.key : keyOf(name);
+    track.title = !data.title.isEmpty() ? data.title : titleOf(path);
+    track.titleEn = data.titleEn;
+    track.titleJa = data.titleJa;
+    track.genre = data.genre;
+    track.lyrics = data.lyrics;
+    track.lyricsJa = data.lyricsJa;
+    track.vocalLanguage = data.vocalLanguage;
+    track.sung = data.sung;
+    track.recipe = data.recipe;
+    track.hasRecipe = data.hasRecipe();
+    return track;
+}
+
+void Flow::loadPlaylist(int index, int direction) {
+    if (!inPlaylist())
+        return;
+    const int count = int(m_playlistPaths.size());
+    const int token = ++m_playlistToken;
+    m_error.clear();
+    if (count == 0) {
+        m_current = {};
+        m_playlistPos = -1;
+        m_error = tr("The playlist is empty");
+        emit changed();
+        return;
+    }
+    // Between tunes, there is nothing to play while the next is read.
+    m_current = {};
+    emit changed();
+    tryPlaylistAt(index, direction, 0, m_run, token);
+}
+
+void Flow::tryPlaylistAt(int index, int direction, int attempts, int run, int token) {
+    if (run != m_run || token != m_playlistToken || !inPlaylist())
+        return;
+    const int count = int(m_playlistPaths.size());
+    if (count == 0)
+        return;
+    // Files that aren't there, or hold nothing, are passed over without
+    // asking ffmpeg about them.
+    while (attempts < count) {
+        const int at = wrapped(index, count);
+        const QString path = m_playlistPaths.at(at);
+        const QFileInfo info(path);
+        if (!info.isFile() || info.size() <= 0) {
+            index = at + direction;
+            ++attempts;
+            continue;
+        }
+        measure(path, run, token, [this, at, path, direction, attempts, run, token](bool ok, const QVariantList &wave) {
+            if (run != m_run || token != m_playlistToken)
+                return;
+            if (!ok) {
+                tryPlaylistAt(at + direction, direction, attempts + 1, run, token);
+                return;
+            }
+            Track track = trackOf(path);
+            // A file of the user's own with no name of its own is named for it.
+            if (track.title.isEmpty())
+                track.title = QFileInfo(path).completeBaseName();
+            track.wave = wave;
+            m_current = track;
+            m_playlistPos = at;
+            m_unplayed = 0;
+            m_error.clear();
+            emit changed();
+            maybeTranslate(m_current);
+        });
+        return;
+    }
+    // Every tune tried once and none of them read: the playlist says so.
+    m_current = {};
+    m_playlistPos = -1;
+    m_error = tr("None of the tunes in this playlist could be played");
+    emit changed();
+}
+
+void Flow::measure(const QString &path, int run, int token, std::function<void(bool, const QVariantList &)> done) {
+    auto *sound = new QProcess(this);
+    auto levels = std::make_shared<QByteArray>();
+    auto rest = std::make_shared<QByteArray>();
+    auto answered = std::make_shared<bool>(false);
+    const auto take = [sound, levels, rest] {
+        constexpr qsizetype window = 80;
+        *rest += sound->readAllStandardOutput();
+        qsizetype at = 0;
+        for (; at + window * 2 <= rest->size(); at += window * 2) {
+            qint64 sum = 0;
+            for (qsizetype i = 0; i < window; ++i)
+                sum += std::abs(int(qFromLittleEndian<qint16>(rest->constData() + at + i * 2)));
+            const qint16 level = qToLittleEndian<qint16>(qint16(sum / window));
+            levels->append(reinterpret_cast<const char *>(&level), 2);
+        }
+        rest->remove(0, at);
+    };
+    connect(sound, &QProcess::readyReadStandardOutput, this, take);
+    connect(sound, &QProcess::finished, this,
+            [this, sound, take, levels, done, answered, run, token](int code) mutable {
+        sound->deleteLater();
+        if (*answered)
+            return;
+        *answered = true;
+        if (run != m_run || (token >= 0 && token != m_playlistToken)) {
+            done(false, {});
+            return;
+        }
+        take();
+        if (code != 0 || levels->isEmpty()) {
+            done(false, {});
+            return;
+        }
+        done(true, shapeOf(*levels));
+    });
+    // Without ffmpeg a file that's there still plays, with no shape to show.
+    connect(sound, &QProcess::errorOccurred, this,
+            [this, sound, done, answered, run, token](QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart)
+            return;
+        sound->deleteLater();
+        if (*answered)
+            return;
+        *answered = true;
+        done(run == m_run && (token < 0 || token == m_playlistToken), {});
+    });
+    sound->setStandardErrorFile(QProcess::nullDevice());
+    sound->start("ffmpeg", {"-loglevel", "error", "-i", path, "-ac", "1", "-ar", "8000", "-f", "s16le", "-"});
+}
+
+void Flow::maybeTranslate(const Track &track) {
+    if (!m_lyricist || !m_lyricist->enabled() || !m_lyricist->configured())
+        return;
+    if (track.path.isEmpty() || !track.titleEn.isEmpty() || track.title.isEmpty())
+        return;
+    // Nothing to translate in a name that's only a voice holding a note.
+    if (Lyricist::looksLikeVocalizing(track.title))
+        return;
+    const QString language = Genres::language(track.genre);
+    if (language.isEmpty() && !Lyricist::containsJapanese(track.title))
+        return;
+    if (m_translating.contains(track.path))
+        return;
+    m_translating.insert(track.path);
+    const int run = m_run;
+    const QString path = track.path;
+    const QString title = track.title;
+    m_lyricist->translateTitle(title, language,
+                               [this, run, path, title](const Lyricist::Translation &translation) {
+        m_translating.remove(path);
+        if (run != m_run || !translation.ok)
+            return;
+        QJsonObject patch;
+        if (!translation.titleEn.isEmpty())
+            patch["title_en"] = translation.titleEn;
+        if (!translation.titleJa.isEmpty())
+            patch["title_ja"] = translation.titleJa;
+        // A name in kana or kanji is shown in romaji, with its own script
+        // kept, once there is one to show.
+        QString shown = title;
+        if (Lyricist::containsJapanese(title) && !translation.titleRomaji.isEmpty()) {
+            shown = translation.titleRomaji;
+            patch["title"] = shown;
+            if (translation.titleJa.isEmpty())
+                patch["title_ja"] = title;
+        }
+        if (patch.isEmpty())
+            return;
+        Sidecar::updateFields(path, patch);
+        if (m_current.path != path)
+            return;
+        if (patch.contains("title"))
+            m_current.title = patch.value("title").toString();
+        if (patch.contains("title_en"))
+            m_current.titleEn = patch.value("title_en").toString();
+        if (patch.contains("title_ja"))
+            m_current.titleJa = patch.value("title_ja").toString();
+        emit changed();
+    });
+}
+
+void Flow::whenModelReady(int run, std::function<void(bool)> done, int waited) {
+    if (run != m_run)
+        return;
+    const QString state = m_models->state();
+    if (state == "ready") {
+        done(true);
+        return;
+    }
+    // A model that isn't set up, or can't be for want of memory, isn't one
+    // to wait on.
+    if (state == "none" || state == "noEngine" || state == "blocked" || state == "installing") {
+        done(false);
+        return;
+    }
+    if (state == "installed" && !m_models->working() && waited == 0)
+        m_models->start();
+    if (waited >= startGraceMs) {
+        done(false);
+        return;
+    }
+    QTimer::singleShot(200, this, [this, run, done, waited] { whenModelReady(run, done, waited + 200); });
+}
+
+void Flow::post(const QString &path, const QJsonObject &body, std::function<void(bool, const QByteArray &)> done) {
+    const int run = m_run;
+    QNetworkReply *reply = send("POST", path, body);
+    new Stay(reply);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, run, done] {
+        reply->deleteLater();
+        if (run != m_run)
+            return;
+        if (reply->error() != QNetworkReply::NoError) {
+            done(false, {});
+            return;
+        }
+        const QString id = parse(reply->readAll()).value("id").toString();
+        if (id.isEmpty()) {
+            done(false, {});
+            return;
+        }
+        pollJob(id, run, done);
+    });
+}
+
+void Flow::pollJob(const QString &id, int run, std::function<void(bool, const QByteArray &)> done) {
+    if (run != m_run) {
+        cancelJob(id);
+        return;
+    }
+    QTimer::singleShot(100, this, [this, id, run, done] {
+        if (run != m_run) {
+            cancelJob(id);
+            return;
+        }
+        QNetworkReply *reply = send("GET", "/job?id=" + id);
+        connect(reply, &QNetworkReply::finished, this, [this, reply, id, run, done] {
+            reply->deleteLater();
+            const QJsonObject answer = parse(reply->readAll());
+            if (run != m_run) {
+                cancelJob(id);
+                return;
+            }
+            const QString status = answer.value("status").toString();
+            if (reply->error() != QNetworkReply::NoError || status == "failed" || status == "cancelled") {
+                done(false, {});
+                return;
+            }
+            if (status != "done") {
+                pollJob(id, run, done);
+                return;
+            }
+            QNetworkReply *result = send("GET", "/job?id=" + id + "&result=1");
+            connect(result, &QNetworkReply::finished, this, [this, result, run, done] {
+                result->deleteLater();
+                if (run != m_run)
+                    return;
+                if (result->error() != QNetworkReply::NoError) {
+                    done(false, {});
+                    return;
+                }
+                done(true, result->readAll());
+            });
+        });
+    });
+}
+
+void Flow::regenerate(bool exact) {
+    if (m_current.path.isEmpty())
+        return;
+    regenerateTrack(m_current.path, exact);
+}
+
+void Flow::regenerateTrack(const QString &mp3Path, bool exact) {
+    if (mp3Path.isEmpty())
+        return;
+    const Sidecar::Data kept = Sidecar::read(mp3Path);
+    if (!kept.hasRecipe()) {
+        m_error = tr("This tune has no recipe, so it can't be made again");
+        emit changed();
+        return;
+    }
+    const int run = m_run;
+    m_error.clear();
+    whenModelReady(run, [this, mp3Path, exact, run](bool ready) {
+        if (run != m_run)
+            return;
+        if (!ready) {
+            m_error = tr("The music model isn't running");
+            emit changed();
+            return;
+        }
+        // Read again once the model is up: the tune may have gained its
+        // translation while the model was starting.
+        const Sidecar::Data data = Sidecar::read(mp3Path);
+        if (!data.hasRecipe()) {
+            m_error = tr("This tune has no recipe, so it can't be made again");
+            emit changed();
+            return;
+        }
+        if (exact) {
+            regenerateExact(mp3Path, data.recipe, run);
+            return;
+        }
+        QString lyrics = data.recipe.value("lyrics").toString();
+        if (lyrics.isEmpty())
+            lyrics = data.lyrics;
+        QString language = data.vocalLanguage;
+        if (language.isEmpty())
+            language = data.recipe.value("vocal_language").toString();
+        int duration = data.recipe.value("duration").toInt();
+        if (duration <= 0)
+            duration = trackSeconds;
+        regenerateVariation(mp3Path, data.recipe, lyrics, language, duration, run);
+    });
+}
+
+void Flow::regenerateExact(const QString &source, const QJsonObject &recipe, int run) {
+    post("/synth", recipe, [this, source, recipe, run](bool ok, const QByteArray &rendered) {
+        if (run != m_run)
+            return;
+        if (!ok) {
+            m_error = tr("The tune couldn't be made");
+            emit changed();
+            return;
+        }
+        saveRegenerated(source, recipe, rendered, run);
+    });
+}
+
+void Flow::regenerateVariation(const QString &source, const QJsonObject &recipe, const QString &lyrics,
+                               const QString &vocalLanguage, int duration, int run) {
+    QJsonObject body{{"caption", recipe.value("caption").toString()}, {"lyrics", lyrics},
+                     {"vocal_language", vocalLanguage}, {"duration", duration}};
+    post("/lm", body, [this, source, run](bool ok, const QByteArray &written) {
+        if (run != m_run)
+            return;
+        const QJsonObject song = ok ? QJsonDocument::fromJson(written).array().first().toObject() : QJsonObject();
+        if (song.isEmpty()) {
+            m_error = tr("The tune couldn't be made");
+            emit changed();
+            return;
+        }
+        post("/synth", song, [this, source, song, run](bool made, const QByteArray &rendered) {
+            if (run != m_run)
+                return;
+            if (!made) {
+                m_error = tr("The tune couldn't be made");
+                emit changed();
+                return;
+            }
+            saveRegenerated(source, song, rendered, run);
+        });
+    });
+}
+
+void Flow::saveRegenerated(const QString &source, const QJsonObject &recipe, const QByteArray &rendered,
+                           int run) {
+    const QByteArray sound = soundOf(rendered);
+    if (sound.isEmpty()) {
+        m_error = tr("The tune couldn't be made");
+        emit changed();
+        return;
+    }
+    const Sidecar::Data original = Sidecar::read(source);
+    const QString tunes = QFileInfo(source).absolutePath();
+    const int bpm = recipe.value("bpm").toInt() > 0 ? recipe.value("bpm").toInt() : original.bpm;
+    const QString key = !recipe.value("keyscale").toString().isEmpty() ? recipe.value("keyscale").toString()
+                                                                      : original.key;
+    // The new rendition is kept beside the one it came from, under a name
+    // none of them has.
+    QString name = fileName(QDateTime::currentDateTime(), bpm, key, original.sung);
+    for (int copy = 2; QFile::exists(tunes + "/" + name); ++copy)
+        name = name.section('.', 0, -2) + QString("_%1.mp3").arg(copy);
+    const QString path = tunes + "/" + name;
+    const QByteArray named = titled(sound, original.title);
+    QSaveFile file(path);
+    file.setDirectWriteFallback(false);
+    if (!file.open(QIODevice::WriteOnly) || file.write(named) != named.size() || !file.commit()) {
+        m_error = tr("Couldn't save the tune in %1").arg(tunes);
+        emit changed();
+        return;
+    }
+    Sidecar::Data data = original;
+    data.bpm = bpm;
+    data.key = key;
+    data.created = QDateTime::currentDateTime().toString(Qt::ISODate);
+    data.recipe = recipe;
+    const QString lyrics = recipe.value("lyrics").toString();
+    if (!lyrics.isEmpty())
+        data.lyrics = lyrics;
+    if (!Sidecar::write(path, data)) {
+        m_error = tr("Couldn't save the tune in %1").arg(tunes);
+        emit changed();
+        return;
+    }
+    Track track = trackOf(path);
+    track.genre = original.genre.isEmpty() ? m_genre : original.genre;
+    track.made = true;
+    measure(path, run, -1, [this, track, run](bool ok, const QVariantList &wave) mutable {
+        if (run != m_run)
+            return;
+        track.wave = ok ? wave : QVariantList();
+        m_current = track;
+        m_error.clear();
+        emit changed();
+        maybeTranslate(m_current);
+    });
 }

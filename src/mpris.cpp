@@ -145,11 +145,13 @@ QString Mpris::tuneId() const {
 QVariantMap Mpris::metadata() const {
     if (!hasTune())
         return {{"mpris:trackid", QVariant::fromValue(QDBusObjectPath(tuneId()))}};
+    // A playlist is the album a tune plays from; a genre is its own.
+    const QString album = m_flow->inPlaylist() ? m_flow->playlistName() : Genres::name(m_flow->genre());
     QVariantMap tune{
         {"mpris:trackid", QVariant::fromValue(QDBusObjectPath(tuneId()))},
         {"xesam:title", m_flow->title()},
         {"xesam:artist", QStringList{"Flowtunes"}},
-        {"xesam:album", Genres::name(m_flow->genre())},
+        {"xesam:album", album},
         {"xesam:genre", QStringList{Genres::name(m_flow->genre())}},
         {"xesam:url", m_flow->track().toString()},
     };
@@ -163,6 +165,15 @@ QVariantMap Mpris::metadata() const {
 void Mpris::next() {
     if (hasTune())
         m_flow->next();
+}
+
+void Mpris::previous() {
+    // Within the first few seconds of a playlist's tune, back goes to the one
+    // before; after that, or in a genre, it starts this one over.
+    if (m_flow->inPlaylist() && m_position < 3000)
+        m_flow->previous();
+    else
+        seekTo(0);
 }
 
 void Mpris::seekTo(qint64 microseconds) {

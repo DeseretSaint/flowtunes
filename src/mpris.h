@@ -39,13 +39,15 @@ public:
     bool hasTune() const;
 
     // What it's asked. Previous plays the tune from its start: the flow only
-    // goes on. Stop pauses it at its start, which is where Play goes on from.
+    // goes on. In a playlist, asked within its first few seconds, it goes
+    // back to the tune before. Stop pauses it at its start, which is where
+    // Play goes on from.
     void play() { emit pauseAsked(false); }
     void pause() { emit pauseAsked(true); }
     void playPause() { emit pauseAsked(hasTune() && !m_paused); }
     void stop();
     void next();
-    void previous() { seekTo(0); }
+    void previous();
     // From where it is, or to a point, in microseconds.
     void seek(qint64 offset) { seekTo(m_position * 1000 + offset); }
     void seekTo(qint64 microseconds);

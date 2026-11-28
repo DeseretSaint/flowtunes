@@ -8,7 +8,9 @@
 Backend::Backend(const Places &places, QObject *parent)
     : QObject(parent),
       m_models(places.engineState, places.engineKey, places.engineCommand, places.meminfo),
-      m_flow(&m_models, places.musicFolder),
+      m_playlists(places.musicFolder),
+      m_lyricist({places.llmUrl, places.llmKey, places.llmModel}),
+      m_flow(&m_models, places.musicFolder, nullptr, &m_playlists, &m_lyricist),
       m_mpris(&m_flow) {}
 
 QString Backend::sinkForMonitor(const QString &monitor) {

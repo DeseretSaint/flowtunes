@@ -60,6 +60,12 @@ const QList<Genre> &all() {
           "soft flute melody", "slow rolling bassline", "sunset beach mood"},
          {"Smoky", "Sunlit", "Slow", "Hazy", "Drifting", "Warm", "Low", "Golden", "Faded", "Coastal"},
          {"Bazaar", "Shoreline", "Caravan", "Veranda", "Lagoon", "Dusk", "Courtyard", "Breeze", "Market", "Haze"}},
+        {"jpop", "J-Pop", "chill J-pop, bright piano and clean electric guitar, warm R&B-tinged chords, melodic bass, soft live drums, stylish and emotive",
+         "chill J-pop song, expressive Japanese female vocals, catchy sung hook, warm R&B-tinged chords, soft live drums",
+         {"sparkling piano intro", "clean funky guitar riff", "warm Rhodes chords", "punchy chorus lift", "melodic bass groove",
+          "gentle brushy drums", "dreamy breakdown", "city pop guitar accents", "shimmering synth pad", "hooky vocal refrain"},
+         {"Chill", "Stylish", "Dreamy", "Neon", "Gentle", "Golden", "Breezy", "Tender", "Bright", "Mellow"},
+         {"Tokyo", "Rooftop", "Midnight", "Bicycle", "Season", "Window", "Train", "Skyline", "Rain", "Nightfall"}, "ja"},
         {"postrock", "Post-Rock", "post-rock, clean delayed electric guitars, slow build, wide and cinematic, emotional",
          "post-rock song with vocals, emotional sung verses, delayed guitars, slow build",
          {"tremolo-picked guitar crescendo", "soft piano opening", "swelling strings", "steady driving drums", "shimmering reverb",
@@ -95,6 +101,13 @@ QString name(const QString &id) {
     for (const Genre &genre : all())
         if (genre.id == id)
             return genre.name;
+    return {};
+}
+
+QString language(const QString &id) {
+    for (const Genre &genre : all())
+        if (genre.id == id)
+            return genre.language;
     return {};
 }
 

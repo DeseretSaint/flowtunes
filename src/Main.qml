@@ -35,6 +35,7 @@ ApplicationWindow {
         "jazz": qsTr("Jazz"),
         "classical": qsTr("Classical"),
         "downtempo": qsTr("Downtempo"),
+        "jpop": qsTr("J-Pop"),
         "postrock": qsTr("Post-Rock"),
         "acoustic": qsTr("Acoustic"),
         "cinematic": qsTr("Cinematic")

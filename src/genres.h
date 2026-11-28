@@ -20,6 +20,9 @@ struct Genre {
     // What its instrumental tunes are named from: one of each.
     QStringList moods;
     QStringList things;
+    // The language its sung tunes are in, when it isn't the desktop's, as a
+    // tag the way a locale writes one: "ja".
+    QString language;
 };
 
 namespace Genres {
@@ -28,6 +31,9 @@ const QList<Genre> &all();
 QStringList ids();
 bool has(const QString &id);
 QString name(const QString &id);
+// The language its sung tunes are in whoever sings them: the desktop's when
+// the genre says nothing.
+QString language(const QString &id);
 // What the music model is asked for: the genre's sound with two of its
 // turns, without a voice, or with lyrics as a song of the genre with one.
 QString caption(const QString &id, QRandomGenerator &random, bool lyrics = false);

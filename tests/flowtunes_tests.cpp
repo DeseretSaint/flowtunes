@@ -302,8 +302,8 @@ private slots:
 
     void everyGenreAsksForItsOwnSoundWithoutAVoice() {
         const QStringList ids = Genres::ids();
-        QCOMPARE(ids.size(), 12);
-        QCOMPARE(QSet<QString>(ids.begin(), ids.end()).size(), 12);
+        QCOMPARE(ids.size(), 13);
+        QCOMPARE(QSet<QString>(ids.begin(), ids.end()).size(), 13);
         QRandomGenerator random(7);
         for (const Genre &genre : Genres::all()) {
             QSet<QString> captions;
@@ -319,6 +319,9 @@ private slots:
         QVERIFY(Genres::caption("polka", random).isEmpty());
         QVERIFY(Genres::caption("jazz", random, true).startsWith("vocal jazz song"));
         QVERIFY(!Genres::caption("jazz", random, true).contains("instrumental"));
+        // A genre of a language of its own says so; the rest are sung in the desktop's.
+        QCOMPARE(Genres::language("jpop"), QString("ja"));
+        QVERIFY(Genres::language("jazz").isEmpty());
         QCOMPARE(Flow::sungLines("[Intro]\n\n[Instrumental]"), 0);
         QCOMPARE(Flow::sungLines("[Verse]\nOne line\n And another\n\n[Chorus]\nA third"), 3);
     }

@@ -373,9 +373,13 @@ void Flow::compose() {
     // its tempo and key, and its notes, which go back to be rendered as they are.
     // Left without lyrics it writes its own, in the language asked for.
     const bool sung = effectiveLyrics();
+    // A genre of a language of its own is sung in it, whatever the desktop says.
+    QString language = Genres::language(m_genre);
+    if (language.isEmpty())
+        language = m_language.isEmpty() ? QString("en") : m_language.section('-', 0, 0);
     submit("/lm", {{"caption", Genres::caption(m_genre, *QRandomGenerator::global(), sung)},
                    {"lyrics", sung ? "" : "[Instrumental]"}, {"duration", trackSeconds},
-                   {"vocal_language", m_language.isEmpty() ? QString("en") : m_language.section('-', 0, 0)}},
+                   {"vocal_language", language}},
            [this, sung](const QByteArray &written) {
         const QJsonObject song = QJsonDocument::fromJson(written).array().first().toObject();
         if (song.isEmpty()) {

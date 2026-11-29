@@ -8,6 +8,12 @@
         <file alias="icons/play.svg">icons/play.svg</file>
         <file alias="icons/pause.svg">icons/pause.svg</file>
         <file alias="icons/next.svg">icons/next.svg</file>
+        <file alias="icons/heart.svg">icons/heart.svg</file>
+        <file alias="icons/heart-filled.svg">icons/heart-filled.svg</file>
+        <file alias="icons/playlists.svg">icons/playlists.svg</file>
+        <file alias="icons/playlist-add.svg">icons/playlist-add.svg</file>
+        <file alias="icons/previous.svg">icons/previous.svg</file>
+        <file alias="icons/regenerate.svg">icons/regenerate.svg</file>
         <file alias="flowtunes.svg">../share/flowtunes.svg</file>
         <file alias="i18n/ar.json">i18n/ar.json</file>
         <file alias="i18n/bg.json">i18n/bg.json</file>

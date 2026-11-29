@@ -20,7 +20,12 @@ ApplicationWindow {
 
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
     readonly property var flow: backend.flow
+    readonly property var playlists: backend.playlists
+    readonly property var lyricist: backend.lyricist
     readonly property var models: backend.models
+    // An open popup keeps the window's single-key shortcuts out of the way,
+    // so a playlist name is only ever typed.
+    readonly property bool modalOpen: help.opened || sheet.opened || playlistsPopup.opened || savePopup.opened
     readonly property color muted: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.68)
     readonly property color line: theme.colors.selection
 
@@ -63,10 +68,15 @@ ApplicationWindow {
     onActiveChanged: if (active) models.checkMemory()
     // The genres are on show: nothing plays yet, or another genre is being picked.
     property bool picking: true
-    readonly property bool choosing: picking || flow.genre === ""
+    readonly property bool choosing: picking || !flow.active
     // The genre the keyboard is on.
     property int chosen: Math.max(0, flow.genres.indexOf(flow.lastGenre))
     property bool paused: false
+    // The tune playing is a favorite. Read through the playlists' items, so a
+    // change made anywhere is followed here.
+    readonly property bool currentFavorite: (win.playlists.items.length >= 0) && win.playlists.isFavorite(win.flow.trackPath)
+    // Whether any playlist, Favorites included, has a tune to play.
+    readonly property bool hasPlaylistTracks: (win.playlists.items.length >= 0) && win.playlists.items.some(item => item.count > 0)
 
     // The sink the music plays through: the one of the monitor the window is on,
     // asked of the desktop's router. PipeWire pins a stream to the device it was
@@ -75,7 +85,7 @@ ApplicationWindow {
     property string monitorSink: backend.sinkForMonitor(screen ? screen.name : "")
     readonly property TunePlayer player: playerLoader.item as TunePlayer
     // No tune to play yet: the first one, or the next after a skip, is on its way.
-    readonly property bool waiting: flow.genre !== "" && flow.track.toString() === "" && flow.error === ""
+    readonly property bool waiting: flow.active && flow.track.toString() === "" && flow.error === ""
 
     function pick(index) {
         chosen = index
@@ -83,6 +93,16 @@ ApplicationWindow {
         picking = false
         models.checkMemory()
         flow.play(flow.genres[index])
+    }
+    // Plays a playlist from one of its tunes, without the music model.
+    function pickPlaylist(id, index) {
+        paused = false
+        picking = false
+        flow.playPlaylist(id, index)
+    }
+    function toggleCurrentFavorite() {
+        if (win.flow.trackPath !== "")
+            win.playlists.toggleFavorite(win.flow.trackPath, win.flow.title)
     }
     function move(by) {
         chosen = (chosen + by + flow.genres.length) % flow.genres.length
@@ -146,9 +166,9 @@ ApplicationWindow {
     Connections {
         target: backend.mpris
         function onPauseAsked(paused) {
-            if (!paused && win.flow.genre !== "" && (win.blocked || win.flow.error !== ""))
+            if (!paused && win.flow.active && (win.blocked || win.flow.error !== ""))
                 win.again()
-            else if (win.flow.genre !== "")
+            else if (win.flow.active)
                 win.paused = paused
             else if (!paused && win.usable)
                 win.pick(win.chosen)
@@ -167,16 +187,18 @@ ApplicationWindow {
     // The model is told to drop a tune it's still making before the app goes.
     onClosing: flow.stop()
 
-    Shortcut { sequence: "?"; onActivated: help.opened ? help.close() : help.open() }
+    // Every single-key shortcut keeps out of an open popup's way, so typing a
+    // playlist name never quits, pauses, skips, or opens anything.
+    Shortcut { sequence: "?"; enabled: !win.modalOpen; onActivated: help.open() }
     Shortcut {
         sequence: "M"
-        enabled: !["noEngine", "none"].includes(win.models.state) && !sheet.opened
+        enabled: !win.modalOpen && !["noEngine", "none"].includes(win.models.state)
         onActivated: sheet.open()
     }
-    Shortcut { sequence: "Q"; onActivated: win.close() }
+    Shortcut { sequence: "Q"; enabled: !win.modalOpen; onActivated: win.close() }
     Shortcut {
         sequence: "Space"
-        enabled: win.usable
+        enabled: !win.modalOpen && (win.usable || win.flow.active)
         onActivated: {
             if (win.choosing)
                 win.pick(win.chosen)
@@ -186,24 +208,28 @@ ApplicationWindow {
                 win.paused = !win.paused
         }
     }
-    Shortcut { sequences: ["Return", "Enter"]; enabled: win.usable && win.choosing; onActivated: win.pick(win.chosen) }
+    Shortcut { sequences: ["Return", "Enter"]; enabled: !win.modalOpen && win.usable && win.choosing; onActivated: win.pick(win.chosen) }
     Shortcut {
         sequences: ["Return", "Enter"]
-        enabled: win.models.state === "installable" && !win.models.working
+        enabled: !win.modalOpen && win.models.state === "installable" && !win.models.working
         onActivated: win.models.install()
     }
-    Shortcut { sequence: "Left"; enabled: win.choosing; onActivated: win.move(win.rightToLeft ? 1 : -1) }
-    Shortcut { sequence: "Right"; enabled: win.choosing; onActivated: win.move(win.rightToLeft ? -1 : 1) }
-    Shortcut { sequence: "Up"; enabled: win.choosing; onActivated: win.move(-tiles.columns) }
-    Shortcut { sequence: "Down"; enabled: win.choosing; onActivated: win.move(tiles.columns) }
-    Shortcut { sequence: "N"; enabled: !win.choosing; onActivated: win.flow.next() }
-    Shortcut { sequence: "G"; enabled: !win.choosing; onActivated: win.picking = true }
-    Shortcut { sequence: "L"; enabled: !win.choosing && win.models.vocals; onActivated: win.flow.lyrics = !win.flow.lyrics }
+    Shortcut { sequence: "Left"; enabled: !win.modalOpen && win.choosing; onActivated: win.move(win.rightToLeft ? 1 : -1) }
+    Shortcut { sequence: "Right"; enabled: !win.modalOpen && win.choosing; onActivated: win.move(win.rightToLeft ? -1 : 1) }
+    Shortcut { sequence: "Up"; enabled: !win.modalOpen && win.choosing; onActivated: win.move(-tiles.columns) }
+    Shortcut { sequence: "Down"; enabled: !win.modalOpen && win.choosing; onActivated: win.move(tiles.columns) }
+    Shortcut { sequence: "N"; enabled: !win.modalOpen && !win.choosing; onActivated: win.flow.next() }
+    Shortcut { sequence: "G"; enabled: !win.modalOpen && !win.choosing && win.usable; onActivated: win.picking = true }
+    Shortcut { sequence: "L"; enabled: !win.modalOpen && !win.choosing && win.models.vocals && !win.flow.inPlaylist; onActivated: win.flow.lyrics = !win.flow.lyrics }
+    Shortcut { sequence: "F"; enabled: !win.modalOpen && win.flow.track.toString() !== ""; onActivated: win.toggleCurrentFavorite() }
+    Shortcut { sequence: "S"; enabled: !win.modalOpen && win.flow.track.toString() !== ""; onActivated: savePopup.open() }
+    Shortcut { sequence: "P"; enabled: !win.modalOpen; onActivated: playlistsPopup.open() }
+    Shortcut { sequence: "B"; enabled: !win.modalOpen && win.flow.canGoPrevious; onActivated: win.flow.previous() }
     // The lyrics are sung in the language the desktop speaks.
     Binding { target: win.flow; property: "language"; value: translator.language }
     Shortcut {
         sequence: "Escape"
-        enabled: win.flow.genre !== "" && !help.opened
+        enabled: !win.modalOpen && win.flow.active && win.usable
         onActivated: win.picking = !win.picking
     }
 
@@ -255,7 +281,9 @@ ApplicationWindow {
         property string glyph
         property string key
         property bool main: false
-        readonly property color ink: main ? theme.accentForeground : hovered ? theme.accent : theme.foreground
+        // On when what it stands for is: tinted with the accent, like a hover.
+        property bool active: false
+        readonly property color ink: main ? theme.accentForeground : hovered || active ? theme.accent : theme.foreground
         implicitWidth: main ? 56 : 44
         implicitHeight: implicitWidth
         padding: 0
@@ -292,7 +320,7 @@ ApplicationWindow {
             colorA: theme.colors.cyan || theme.accent
             colorB: theme.accent
             colorC: theme.colors.magenta || theme.accent
-            intensity: !win.usable || win.choosing ? 0.5 : win.paused ? 0.3 : 1
+            intensity: (!win.usable && !win.flow.active) || win.choosing ? 0.5 : win.paused ? 0.3 : 1
             // Still while the music is: it redraws the whole window on the
             // GPU the model makes the music with.
             moving: !win.paused || win.choosing
@@ -302,7 +330,7 @@ ApplicationWindow {
         // No music model to play with: what's missing, and the way to get it.
         ColumnLayout {
             objectName: "setup"
-            visible: !win.usable
+            visible: !win.usable && !win.flow.active
             readonly property bool choosingModel: win.models.state === "installable" && win.models.offers.length > 1
             readonly property string vendorLogo: win.models.logo(win.models.vendor, theme.light)
             anchors.centerIn: parent
@@ -466,6 +494,14 @@ ApplicationWindow {
                 text: qsTr("Set it up")
                 onClicked: win.models.install()
             }
+            // Kept tunes play without any music model at all.
+            FlowButton {
+                objectName: "setupPlaylists"
+                Layout.alignment: Qt.AlignHCenter
+                visible: win.hasPlaylistTracks
+                text: qsTr("Playlists")
+                onClicked: playlistsPopup.open()
+            }
             // The engine's own words, for what went wrong or why nothing fits.
             Label {
                 Layout.fillWidth: true
@@ -548,13 +584,20 @@ ApplicationWindow {
                     }
                 }
             }
+            FlowButton {
+                objectName: "openPlaylists"
+                Layout.alignment: Qt.AlignHCenter
+                Layout.topMargin: 8
+                text: qsTr("Playlists")
+                onClicked: playlistsPopup.open()
+            }
         }
 
         // The flow: the genre, the tune playing in its own shape, and the few
         // things to do with it.
         ColumnLayout {
             objectName: "playing"
-            visible: win.usable && !win.choosing
+            visible: !win.choosing && (win.usable || win.flow.active)
             anchors.fill: parent
             anchors.margins: 48
             spacing: 6
@@ -566,13 +609,23 @@ ApplicationWindow {
                 elide: Text.ElideRight
                 font.pixelSize: 44
                 font.weight: Font.Bold
-                text: win.genreNames[win.flow.genre] || ""
+                text: win.flow.inPlaylist ? win.flow.playlistName : (win.genreNames[win.flow.genre] || "")
+            }
+            // Which tune of the playlist it is.
+            Label {
+                objectName: "playlistPosition"
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
+                font.pixelSize: 12
+                color: win.muted
+                visible: win.flow.inPlaylist && win.flow.playlistCount > 0
+                text: qsTr("%1 of %2").arg(win.flow.playlistIndex).arg(win.flow.playlistCount)
             }
             // Sung, or only played: what the tunes made from here on are.
             Item {
                 id: lyricsSwitch
                 objectName: "lyrics"
-                visible: win.models.vocals
+                visible: win.models.vocals && !win.flow.inPlaylist
                 readonly property bool checked: win.flow.lyrics
                 readonly property color ink: checked ? theme.accent : win.muted
                 Layout.alignment: Qt.AlignHCenter
@@ -641,6 +694,24 @@ ApplicationWindow {
                         parts.push(win.flow.key)
                     return parts.join("  ·  ")
                 }
+            }
+            // The English under a name that isn't in Latin letters.
+            Label {
+                objectName: "subtitle"
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
+                textFormat: Text.PlainText
+                elide: Text.ElideMiddle
+                font.pixelSize: 14
+                color: win.muted
+                visible: win.flow.titleEn !== ""
+                text: win.flow.titleEn
+                // The name in its own script, for the tooltip.
+                readonly property string hint: win.flow.titleJa
+                ToolTip.visible: subtitleHover.hovered && win.flow.titleJa !== ""
+                ToolTip.text: hint
+                ToolTip.delay: 300
+                HoverHandler { id: subtitleHover }
             }
 
             Wave {
@@ -722,6 +793,22 @@ ApplicationWindow {
                     onClicked: win.picking = true
                 }
                 IconButton {
+                    objectName: "playlists"
+                    glyph: "playlists"
+                    key: "P"
+                    active: win.flow.inPlaylist
+                    text: qsTr("Playlists")
+                    onClicked: playlistsPopup.open()
+                }
+                IconButton {
+                    objectName: "previous"
+                    glyph: "previous"
+                    key: "B"
+                    visible: win.flow.canGoPrevious
+                    text: qsTr("Previous")
+                    onClicked: win.flow.previous()
+                }
+                IconButton {
                     objectName: "playPause"
                     main: true
                     glyph: win.paused ? "play" : "pause"
@@ -746,6 +833,21 @@ ApplicationWindow {
                     enabled: !win.waiting && win.flow.error === ""
                     text: qsTr("Next")
                     onClicked: win.flow.next()
+                }
+                IconButton {
+                    objectName: "favorite"
+                    glyph: win.currentFavorite ? "heart-filled" : "heart"
+                    key: "F"
+                    active: win.currentFavorite
+                    text: win.currentFavorite ? qsTr("Remove from favorites") : qsTr("Add to favorites")
+                    onClicked: win.toggleCurrentFavorite()
+                }
+                IconButton {
+                    objectName: "saveToPlaylist"
+                    glyph: "playlist-add"
+                    key: "S"
+                    text: qsTr("Save to playlist")
+                    onClicked: savePopup.open()
                 }
             }
         }
@@ -810,6 +912,8 @@ ApplicationWindow {
             border.color: theme.colors.selection
             radius: theme.radius
         }
+        // The window's own ? is out of the way while a popup is open.
+        Shortcut { sequence: "?"; enabled: help.opened; onActivated: help.close() }
 
         ColumnLayout {
             spacing: 8
@@ -825,6 +929,10 @@ ApplicationWindow {
                     { keys: "Space", action: qsTr("Pause or play"), shown: true },
                     { keys: "N", action: qsTr("Skip to the next tune"), shown: true },
                     { keys: "G", action: qsTr("Pick another genre"), shown: true },
+                    { keys: "F", action: qsTr("Add the tune to your favorites"), shown: true },
+                    { keys: "S", action: qsTr("Save the tune to a playlist"), shown: true },
+                    { keys: "P", action: qsTr("Show your playlists"), shown: true },
+                    { keys: "B", action: qsTr("Go back to the previous tune"), shown: true },
                     { keys: "L", action: qsTr("Turn the lyrics on or off"), shown: win.models.vocals },
                     { keys: "M", action: qsTr("Show the music model"), shown: true },
                     { keys: "?", action: qsTr("Show or hide the shortcuts"), shown: true },
@@ -842,6 +950,436 @@ ApplicationWindow {
                     }
                     Label { text: modelData.action }
                 }
+            }
+        }
+    }
+
+    // The playlists: Favorites first, then the ones made here. A playlist
+    // plays from the tunes already kept, with or without a music model.
+    Popup {
+        id: playlistsPopup
+        objectName: "playlistsPopup"
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(win.width - 80, 780)
+        height: Math.min(win.height - 80, 520)
+        modal: true
+        focus: true
+        padding: 20
+        closePolicy: Popup.CloseOnEscape
+        property string selectedId: "favorites"
+        property bool removing: false
+        readonly property var items: (win.playlists.items.length >= 0) ? win.playlists.items : []
+        readonly property var selected: {
+            const list = win.playlists.items
+            for (let i = 0; i < list.length; ++i) {
+                if (list[i].id === selectedId)
+                    return list[i]
+            }
+            return { id: "", name: "", count: 0, isFavorites: false }
+        }
+        readonly property var selectedTracks: (win.playlists.items.length >= 0) ? win.playlists.tracks(selectedId) : []
+        onOpened: {
+            removing = false
+            if (selected.id === "")
+                selectedId = "favorites"
+        }
+        onSelectedIdChanged: removing = false
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+
+        function createPlaylist() {
+            const name = playlistNameField.text.trim()
+            if (name === "")
+                return
+            const id = win.playlists.create(name)
+            if (id === "")
+                return
+            playlistNameField.text = ""
+            selectedId = id
+            removing = false
+        }
+
+        RowLayout {
+            anchors.fill: parent
+            spacing: 18
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            // The playlists, and a new one to make.
+            ColumnLayout {
+                Layout.preferredWidth: 240
+                Layout.fillHeight: true
+                spacing: 8
+
+                Label {
+                    Layout.fillWidth: true
+                    font.pixelSize: 18
+                    font.weight: Font.DemiBold
+                    text: qsTr("Playlists")
+                }
+                ListView {
+                    id: playlistsList
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    model: playlistsPopup.items
+                    delegate: Rectangle {
+                        id: playlistRow
+                        required property var modelData
+                        objectName: "playlist-" + modelData.id
+                        width: ListView.view.width
+                        height: 46
+                        radius: theme.radius
+                        color: playlistsPopup.selectedId === modelData.id
+                            ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.18)
+                            : playlistRowHover.hovered ? Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.06)
+                            : "transparent"
+
+                        ColumnLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 10
+                            spacing: 0
+                            Label {
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
+                                font.pixelSize: 14
+                                text: modelData.isFavorites ? qsTr("Favorites") : modelData.name
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                font.pixelSize: 11
+                                color: win.muted
+                                text: qsTr("%1 tunes").arg(modelData.count)
+                            }
+                        }
+                        HoverHandler { id: playlistRowHover }
+                        TapHandler {
+                            onTapped: {
+                                playlistsPopup.selectedId = modelData.id
+                                playlistsPopup.removing = false
+                            }
+                        }
+                    }
+                }
+                TextField {
+                    id: playlistNameField
+                    objectName: "playlistName"
+                    Layout.fillWidth: true
+                    placeholderText: qsTr("New playlist")
+                    onAccepted: playlistsPopup.createPlaylist()
+                }
+                FlowButton {
+                    objectName: "playlistCreate"
+                    Layout.fillWidth: true
+                    enabled: playlistNameField.text.trim() !== ""
+                    text: qsTr("Create")
+                    onClicked: playlistsPopup.createPlaylist()
+                }
+            }
+
+            // The playlist picked, and its tunes.
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                spacing: 8
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    Label {
+                        objectName: "playlistTitle"
+                        Layout.fillWidth: true
+                        elide: Text.ElideRight
+                        font.pixelSize: 20
+                        font.weight: Font.DemiBold
+                        text: playlistsPopup.selected.isFavorites ? qsTr("Favorites") : playlistsPopup.selected.name
+                    }
+                    Label {
+                        font.pixelSize: 12
+                        color: win.muted
+                        text: qsTr("%1 tunes").arg(playlistsPopup.selectedTracks.length)
+                    }
+                    FlowButton {
+                        objectName: "playPlaylist"
+                        enabled: playlistsPopup.selectedTracks.length > 0
+                        text: qsTr("Play")
+                        onClicked: {
+                            win.pickPlaylist(playlistsPopup.selectedId, 0)
+                            playlistsPopup.close()
+                        }
+                    }
+                    FlowButton {
+                        objectName: "deletePlaylist"
+                        visible: playlistsPopup.selected.id !== "" && !playlistsPopup.selected.isFavorites
+                        text: playlistsPopup.removing ? qsTr("Delete playlist?") : qsTr("Delete")
+                        onClicked: {
+                            if (!playlistsPopup.removing) {
+                                playlistsPopup.removing = true
+                                return
+                            }
+                            win.playlists.remove(playlistsPopup.selectedId)
+                            playlistsPopup.selectedId = "favorites"
+                            playlistsPopup.removing = false
+                        }
+                    }
+                    FlowButton {
+                        objectName: "closePlaylists"
+                        text: qsTr("Close")
+                        onClicked: playlistsPopup.close()
+                    }
+                }
+
+                Label {
+                    Layout.fillWidth: true
+                    horizontalAlignment: Text.AlignHCenter
+                    color: win.muted
+                    visible: playlistsPopup.selectedTracks.length === 0
+                    text: qsTr("No tunes yet")
+                }
+                ListView {
+                    id: playlistTracks
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    model: playlistsPopup.selectedTracks
+                    delegate: Rectangle {
+                        id: trackRow
+                        required property var modelData
+                        required property int index
+                        objectName: "track-" + index
+                        width: ListView.view.width
+                        height: Math.max(trackContent.implicitHeight + 14, 52)
+                        radius: theme.radius
+                        color: trackRowHover.hovered ? Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.06) : "transparent"
+
+                        RowLayout {
+                            id: trackContent
+                            anchors.fill: parent
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 6
+                            spacing: 8
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 0
+                                Label {
+                                    objectName: "trackTitle-" + trackRow.index
+                                    Layout.fillWidth: true
+                                    elide: Text.ElideRight
+                                    font.pixelSize: 14
+                                    text: trackRow.modelData.title
+                                }
+                                Label {
+                                    objectName: "trackTitleEn-" + trackRow.index
+                                    Layout.fillWidth: true
+                                    elide: Text.ElideRight
+                                    font.pixelSize: 12
+                                    color: win.muted
+                                    visible: trackRow.modelData.titleEn !== ""
+                                    text: trackRow.modelData.titleEn
+                                }
+                                Label {
+                                    Layout.fillWidth: true
+                                    font.pixelSize: 11
+                                    color: win.muted
+                                    text: {
+                                        const parts = []
+                                        if (trackRow.modelData.bpm > 0)
+                                            parts.push(qsTr("%L1 BPM").arg(trackRow.modelData.bpm))
+                                        if (trackRow.modelData.key !== "")
+                                            parts.push(trackRow.modelData.key)
+                                        if (trackRow.modelData.genre !== "")
+                                            parts.push(trackRow.modelData.genre)
+                                        return parts.join("  ·  ")
+                                    }
+                                }
+                            }
+                            IconButton {
+                                objectName: "regenerate-" + trackRow.index
+                                glyph: "regenerate"
+                                visible: trackRow.modelData.hasRecipe && win.usable
+                                text: qsTr("Make again")
+                                onClicked: win.flow.regenerateTrack(trackRow.modelData.path, true)
+                            }
+                            FlowButton {
+                                objectName: "removeTrack-" + trackRow.index
+                                text: qsTr("Remove")
+                                onClicked: win.playlists.removeTrack(playlistsPopup.selectedId, trackRow.modelData.path)
+                            }
+                        }
+                        HoverHandler { id: trackRowHover }
+                        TapHandler {
+                            onTapped: {
+                                win.pickPlaylist(playlistsPopup.selectedId, trackRow.index)
+                                playlistsPopup.close()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Saving the tune playing into a playlist, or making it again.
+    Popup {
+        id: savePopup
+        objectName: "savePopup"
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(win.width - 80, 460)
+        modal: true
+        focus: true
+        padding: 24
+        closePolicy: Popup.CloseOnEscape
+        readonly property var items: (win.playlists.items.length >= 0) ? win.playlists.items : []
+        onOpened: newPlaylistField.text = ""
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+
+        function createAndAdd() {
+            const name = newPlaylistField.text.trim()
+            if (name === "")
+                return
+            const id = win.playlists.create(name)
+            if (id === "")
+                return
+            newPlaylistField.text = ""
+            win.playlists.addTrack(id, win.flow.trackPath, win.flow.title)
+        }
+
+        ColumnLayout {
+            width: parent.width
+            spacing: 10
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label {
+                objectName: "saveTitle"
+                Layout.fillWidth: true
+                elide: Text.ElideRight
+                font.pixelSize: 20
+                font.weight: Font.DemiBold
+                text: win.flow.title
+            }
+            Label {
+                objectName: "saveTitleEn"
+                Layout.fillWidth: true
+                elide: Text.ElideRight
+                font.pixelSize: 13
+                color: win.muted
+                visible: win.flow.titleEn !== ""
+                text: win.flow.titleEn
+            }
+
+            Repeater {
+                model: savePopup.items
+                delegate: Rectangle {
+                    id: playlistChoice
+                    required property var modelData
+                    readonly property bool checked: (win.playlists.items.length >= 0)
+                                                        && win.playlists.contains(modelData.id, win.flow.trackPath)
+                    objectName: "savePlaylist-" + modelData.id
+                    Layout.fillWidth: true
+                    implicitHeight: 42
+                    radius: theme.radius
+                    color: choiceHover.hovered ? Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.06) : "transparent"
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 8
+                        anchors.rightMargin: 8
+                        spacing: 10
+                        Rectangle {
+                            Layout.preferredWidth: 18
+                            Layout.preferredHeight: 18
+                            radius: 4
+                            color: playlistChoice.checked ? theme.accent : "transparent"
+                            border.width: 1
+                            border.color: playlistChoice.checked ? theme.accent : win.line
+                            Label {
+                                anchors.centerIn: parent
+                                visible: playlistChoice.checked
+                                text: "✓"
+                                color: theme.accentForeground
+                                font.pixelSize: 12
+                                font.bold: true
+                            }
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                            text: playlistChoice.modelData.isFavorites ? qsTr("Favorites") : playlistChoice.modelData.name
+                        }
+                        Label {
+                            font.pixelSize: 11
+                            color: win.muted
+                            text: qsTr("%1 tunes").arg(playlistChoice.modelData.count)
+                        }
+                    }
+                    HoverHandler { id: choiceHover }
+                    TapHandler {
+                        onTapped: win.playlists.toggleTrack(playlistChoice.modelData.id, win.flow.trackPath, win.flow.title)
+                    }
+                    Accessible.role: Accessible.CheckBox
+                    Accessible.name: playlistChoice.modelData.isFavorites ? qsTr("Favorites") : playlistChoice.modelData.name
+                    Accessible.checked: checked
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                TextField {
+                    id: newPlaylistField
+                    objectName: "newPlaylistName"
+                    Layout.fillWidth: true
+                    placeholderText: qsTr("New playlist name")
+                    onAccepted: savePopup.createAndAdd()
+                }
+                FlowButton {
+                    objectName: "saveCreate"
+                    text: qsTr("Create")
+                    enabled: newPlaylistField.text.trim() !== ""
+                    onClicked: savePopup.createAndAdd()
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                visible: win.flow.hasRecipe && win.usable
+                FlowButton {
+                    objectName: "regenerateExact"
+                    Layout.fillWidth: true
+                    text: qsTr("Make again")
+                    onClicked: {
+                        win.flow.regenerate(true)
+                        savePopup.close()
+                    }
+                }
+                FlowButton {
+                    objectName: "regenerateVariation"
+                    Layout.fillWidth: true
+                    text: qsTr("Make a variation")
+                    onClicked: {
+                        win.flow.regenerate(false)
+                        savePopup.close()
+                    }
+                }
+            }
+
+            FlowButton {
+                objectName: "saveClose"
+                Layout.alignment: Qt.AlignHCenter
+                text: qsTr("Close")
+                onClicked: savePopup.close()
             }
         }
     }
@@ -1062,6 +1600,50 @@ ApplicationWindow {
                 color: win.muted
                 visible: sheet.local && sheet.running && !sheet.removing
                 text: qsTr("Stopping it frees its memory, and it starts again when you play.")
+            }
+
+            // The words and translations are written by a model on this
+            // machine: nothing is sent anywhere.
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.topMargin: 12
+                implicitHeight: lyricistColumn.implicitHeight + 20
+                radius: theme.radius
+                color: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.05)
+                border.width: 1
+                border.color: win.line
+
+                ColumnLayout {
+                    id: lyricistColumn
+                    anchors.fill: parent
+                    anchors.margins: 10
+                    spacing: 6
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Label {
+                            Layout.fillWidth: true
+                            font.weight: Font.DemiBold
+                            text: qsTr("AI Lyrics & Translations")
+                        }
+                        CheckBox {
+                            objectName: "lyricistToggle"
+                            checked: win.lyricist.enabled
+                            onToggled: win.lyricist.enabled = checked
+                        }
+                    }
+                    Label {
+                        objectName: "lyricistStatus"
+                        Layout.fillWidth: true
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: 12
+                        color: win.muted
+                        text: !win.lyricist.enabled ? qsTr("The music model writes the words on its own.")
+                            : win.lyricist.reachable ? qsTr("The words are written on this machine. Nothing leaves this computer.")
+                            : qsTr("No text model on this machine is answering. The tunes are still made.")
+                    }
+                }
             }
 
             // Another music model to play with, where there's one.

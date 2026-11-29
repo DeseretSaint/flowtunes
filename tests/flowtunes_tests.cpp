@@ -1764,6 +1764,390 @@ private slots:
         QCoreApplication::removeTranslator(&translator);
     }
 
+    void windowFavoritesTheTuneAndKeepsItInAPlaylist() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        FakeServer server;
+        server.sound = m_tone;
+        engineWith(dir.path() + "/engine-state", "active", server.origin());
+        Backend backend({dir.path() + "/engine-state", dir.path() + "/engine-state/key", fakeEngine(dir.path()),
+                         dir.path() + "/music", {}, {}, {}, {}});
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        auto find = [&](const QString &name) -> QQuickItem * {
+            if (auto *found = item(window->contentItem(), name))
+                return found;
+            return window->findChild<QQuickItem *>(name);
+        };
+        auto click = [&](QQuickItem *target) {
+            QVERIFY(target);
+            QTest::mouseClick(window, Qt::LeftButton, {},
+                              target->mapToScene(QPointF(target->width() / 2, target->height() / 2)).toPoint());
+        };
+
+        // A genre plays; paused, its one-second tune stays put while it's saved.
+        QTest::keyClick(window, Qt::Key_Return);
+        auto *playing = item(window->contentItem(), "playing");
+        QVERIFY(playing);
+        QTRY_VERIFY_WITH_TIMEOUT(playing->isVisible() && !backend.flow()->track().isEmpty(), 10000);
+        QTest::keyClick(window, Qt::Key_Space);
+        QVERIFY(window->property("paused").toBool());
+        const QString track = backend.flow()->trackPath();
+        QVERIFY(!track.isEmpty());
+
+        // F toggles the heart, and the button says so in the accent.
+        auto *favorite = item(playing, "favorite");
+        QVERIFY(favorite);
+        QCOMPARE(favorite->property("glyph").toString(), QString("heart"));
+        QVERIFY(!favorite->property("active").toBool());
+        QTest::keyClick(window, Qt::Key_F);
+        QTRY_VERIFY(backend.playlists()->isFavorite(track));
+        QTRY_COMPARE(favorite->property("glyph").toString(), QString("heart-filled"));
+        QVERIFY(favorite->property("active").toBool());
+        QCOMPARE(favorite->property("ink").value<QColor>(), theme.accent());
+        QTest::keyClick(window, Qt::Key_F);
+        QTRY_VERIFY(!backend.playlists()->isFavorite(track));
+        QTRY_COMPARE(favorite->property("glyph").toString(), QString("heart"));
+
+        // S opens the save popup. Q, S and Space typed into the name field are
+        // only ever letters: the window's shortcuts are shut behind the popup.
+        QTest::keyClick(window, Qt::Key_S);
+        auto *savePopup = window->findChild<QObject *>("savePopup");
+        QVERIFY(savePopup);
+        QTRY_VERIFY(savePopup->property("opened").toBool());
+        auto *name = find("newPlaylistName");
+        QVERIFY(name);
+        name->forceActiveFocus();
+        QTRY_VERIFY(name->hasActiveFocus());
+        for (char typed : QByteArray("Night J-Pop"))
+            QTest::keyClick(window, typed);
+        QCOMPARE(name->property("text").toString(), QString("Night J-Pop"));
+        const bool pausedBefore = window->property("paused").toBool();
+        QTest::keyClick(window, Qt::Key_Q);
+        QTest::keyClick(window, Qt::Key_Space);
+        QTest::keyClick(window, Qt::Key_S);
+        QVERIFY(window->isVisible());
+        QCOMPARE(window->property("paused").toBool(), pausedBefore);
+        QVERIFY(savePopup->property("opened").toBool());
+        QCOMPARE(name->property("text").toString(), QString("Night J-Popq s"));
+        for (int typed = 0; typed < 3; ++typed)
+            QTest::keyClick(window, Qt::Key_Backspace);
+        QCOMPARE(name->property("text").toString(), QString("Night J-Pop"));
+
+        // Return makes the playlist and adds the tune to it at once.
+        const QString id = Playlists::slugFor("Night J-Pop");
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(backend.playlists()->nameOf(id), QString("Night J-Pop"));
+        QTRY_VERIFY(backend.playlists()->contains(id, track));
+        QCOMPARE(backend.playlists()->tracks(id).size(), 1);
+
+        // The checkboxes follow the playlists, and clicking Favorites adds it back.
+        QQuickItem *chosen = nullptr;
+        QTRY_VERIFY((chosen = find("savePlaylist-" + id)));
+        QTRY_VERIFY(chosen->property("checked").toBool());
+        QQuickItem *favorites = nullptr;
+        QTRY_VERIFY((favorites = find("savePlaylist-favorites")));
+        QVERIFY(!favorites->property("checked").toBool());
+        click(favorites);
+        QTRY_VERIFY(backend.playlists()->isFavorite(track));
+        // The changed playlists make the checkbox rows anew.
+        QTRY_VERIFY((favorites = find("savePlaylist-favorites")));
+        QTRY_VERIFY(favorites->property("checked").toBool());
+        QTRY_COMPARE(favorite->property("glyph").toString(), QString("heart-filled"));
+
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!savePopup->property("visible").toBool());
+        window->close();
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+    void windowPlaysAPlaylistWithoutAMusicModel() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        FakeServer server;
+        server.sound = m_tone;
+        // No music model at all: a playlist plays from the files on disk.
+        const QString state = dir.path() + "/engine-state";
+        QVERIFY(QDir().mkpath(state));
+        QVERIFY(write(state + "/status.json", "{\"models\":{}}"));
+        QVERIFY(write(state + "/list.json", "[]"));
+        QVERIFY(write(state + "/key", "secret\n"));
+        const QString music = dir.path() + "/music";
+        QVERIFY(QDir().mkpath(music + "/J-Pop"));
+        const QString first = music + "/J-Pop/night.mp3";
+        const QString second = music + "/J-Pop/rain.mp3";
+        QVERIFY(write(first, m_tone));
+        QVERIFY(write(second, m_tone));
+        Sidecar::Data data;
+        data.genre = "jpop";
+        data.title = QString::fromUtf8("夜のバス");
+        data.titleJa = QString::fromUtf8("夜のバス");
+        data.titleEn = QString("The Night Bus");
+        data.bpm = 90;
+        data.key = QString("A minor");
+        QVERIFY(Sidecar::write(first, data));
+
+        Backend backend({state, state + "/key", fakeEngine(dir.path()), music, {}, {}, {}, {}});
+        QVERIFY(!backend.flow()->active());
+        const QString id = backend.playlists()->create("Late Night");
+        QVERIFY(!id.isEmpty());
+        QVERIFY(backend.playlists()->addTrack(id, first, QString::fromUtf8("夜のバス")));
+        QVERIFY(backend.playlists()->addTrack(id, second, "Rain"));
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        auto find = [&](const QString &name) -> QQuickItem * {
+            if (auto *found = item(window->contentItem(), name))
+                return found;
+            return window->findChild<QQuickItem *>(name);
+        };
+        auto click = [&](QQuickItem *target) {
+            QVERIFY(target);
+            QTest::mouseClick(window, Qt::LeftButton, {},
+                              target->mapToScene(QPointF(target->width() / 2, target->height() / 2)).toPoint());
+        };
+
+        // The setup screen offers the kept tunes, since there's a model missing.
+        QVERIFY(item(window->contentItem(), "setup")->isVisible());
+        auto *setupPlaylists = item(window->contentItem(), "setupPlaylists");
+        QVERIFY(setupPlaylists);
+        QVERIFY(setupPlaylists->isVisible());
+        click(setupPlaylists);
+
+        auto *popup = window->findChild<QObject *>("playlistsPopup");
+        QVERIFY(popup);
+        QTRY_VERIFY(popup->property("opened").toBool());
+        QQuickItem *favoritesRow = nullptr;
+        QTRY_VERIFY((favoritesRow = find("playlist-favorites")));
+        QQuickItem *customRow = nullptr;
+        QTRY_VERIFY((customRow = find("playlist-" + id)));
+        QVERIFY(favoritesRow->isVisible());
+        QVERIFY(customRow->isVisible());
+        // Favorites can't be deleted; a playlist made here can.
+        QVERIFY(!find("deletePlaylist")->isVisible());
+
+        click(customRow);
+        QTRY_COMPARE(find("playlistTitle")->property("text").toString(), QString("Late Night"));
+        QQuickItem *firstRow = nullptr;
+        QTRY_VERIFY((firstRow = find("track-0")));
+        QVERIFY(firstRow->isVisible());
+        QCOMPARE(find("trackTitle-0")->property("text").toString(), QString::fromUtf8("夜のバス"));
+        QCOMPARE(find("trackTitleEn-0")->property("text").toString(), QString("The Night Bus"));
+        QVERIFY(find("trackTitleEn-0")->isVisible());
+
+        // Play goes to the playing screen, with no music model and no network.
+        click(find("playPlaylist"));
+        QTRY_VERIFY(!popup->property("visible").toBool());
+        auto *playing = item(window->contentItem(), "playing");
+        QTRY_VERIFY(backend.flow()->inPlaylist());
+        QVERIFY(playing->isVisible());
+        QVERIFY(!item(window->contentItem(), "setup")->isVisible());
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.flow()->track().isEmpty(), 10000);
+        QCOMPARE(backend.flow()->trackPath(), first);
+        QCOMPARE(item(playing, "genre")->property("text").toString(), QString("Late Night"));
+        QCOMPARE(item(playing, "playlistPosition")->property("text").toString(), QString("1 of 2"));
+        QCOMPARE(item(playing, "detail")->property("text").toString(),
+                 QString::fromUtf8("夜のバス") + "  ·  90 BPM  ·  A minor");
+        QCOMPARE(item(playing, "subtitle")->property("text").toString(), QString("The Night Bus"));
+        QVERIFY(item(playing, "subtitle")->isVisible());
+        QVERIFY(!item(playing, "lyrics")->isVisible());
+        QVERIFY(server.requests.isEmpty());
+        QVERIFY(!QFile::exists(dir.path() + "/asked"));
+        QTest::keyClick(window, Qt::Key_Space);
+        QVERIFY(window->property("paused").toBool());
+
+        // The playlist's tunes are listed, and one can be taken out of it.
+        QTest::keyClick(window, Qt::Key_P);
+        QTRY_VERIFY(popup->property("opened").toBool());
+        QQuickItem *removeSecond = nullptr;
+        QTRY_VERIFY((removeSecond = find("removeTrack-1")));
+        click(removeSecond);
+        QTRY_COMPARE(backend.playlists()->tracks(id).size(), 1);
+
+        // Deleting takes two clicks, and never touches the tunes themselves.
+        QQuickItem *removePlaylist = nullptr;
+        QTRY_VERIFY((removePlaylist = find("deletePlaylist")));
+        QVERIFY(removePlaylist->isVisible());
+        QCOMPARE(removePlaylist->property("text").toString(), QString("Delete"));
+        click(removePlaylist);
+        QCOMPARE(removePlaylist->property("text").toString(), QString("Delete playlist?"));
+        QCOMPARE(backend.playlists()->nameOf(id), QString("Late Night"));
+        click(removePlaylist);
+        QTRY_VERIFY(backend.playlists()->nameOf(id).isEmpty());
+        QCOMPARE(backend.playlists()->items().size(), 1);
+        QVERIFY(QFile::exists(first));
+        QVERIFY(QFile::exists(second));
+        QTRY_COMPARE(find("playlistTitle")->property("text").toString(), QString("Favorites"));
+        QVERIFY(!removePlaylist->isVisible());
+
+        window->close();
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+    void windowShowsTheEnglishTitleAndMakesATuneAgain() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        FakeServer server;
+        server.sound = m_tone;
+        engineWith(dir.path() + "/engine-state", "active", server.origin());
+        const QString music = dir.path() + "/music";
+        QVERIFY(QDir().mkpath(music + "/Mine"));
+        const QString tune = music + "/Mine/night.mp3";
+        QVERIFY(write(tune, m_tone));
+        Sidecar::Data data;
+        data.genre = "jpop";
+        data.title = QString::fromUtf8("夜空のバス");
+        data.titleJa = QString::fromUtf8("夜空のバス");
+        data.titleEn = QString("The Night Bus");
+        data.bpm = 92;
+        data.key = QString("D minor");
+        data.sung = true;
+        data.recipe = QJsonObject{{"audio_codes", "1,2,3"}, {"caption", "written out"},
+                                  {"bpm", 92}, {"keyscale", "D minor"}};
+        QVERIFY(Sidecar::write(tune, data));
+        Backend backend({dir.path() + "/engine-state", dir.path() + "/engine-state/key", fakeEngine(dir.path()),
+                         music, {}, {}, {}, {}});
+        const QString id = backend.playlists()->create("Night");
+        QVERIFY(!id.isEmpty());
+        QVERIFY(backend.playlists()->addTrack(id, tune, QString::fromUtf8("夜空のバス")));
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        auto find = [&](const QString &name) -> QQuickItem * {
+            if (auto *found = item(window->contentItem(), name))
+                return found;
+            return window->findChild<QQuickItem *>(name);
+        };
+        auto click = [&](QQuickItem *target) {
+            QVERIFY(target);
+            QTest::mouseClick(window, Qt::LeftButton, {},
+                              target->mapToScene(QPointF(target->width() / 2, target->height() / 2)).toPoint());
+        };
+
+        // The picker has a way into the playlists, and one opens onto its tune.
+        QVERIFY(item(window->contentItem(), "picker")->isVisible());
+        auto *openPlaylists = item(window->contentItem(), "openPlaylists");
+        QVERIFY(openPlaylists);
+        QVERIFY(openPlaylists->isVisible());
+        click(openPlaylists);
+        auto *popup = window->findChild<QObject *>("playlistsPopup");
+        QVERIFY(popup);
+        QTRY_VERIFY(popup->property("opened").toBool());
+        QQuickItem *row = nullptr;
+        QTRY_VERIFY((row = find("playlist-" + id)));
+        click(row);
+        QTRY_COMPARE(find("playlistTitle")->property("text").toString(), QString("Night"));
+        click(find("playPlaylist"));
+        QTRY_VERIFY(!popup->property("visible").toBool());
+        auto *playing = item(window->contentItem(), "playing");
+        QTRY_VERIFY(backend.flow()->inPlaylist());
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.flow()->track().isEmpty(), 10000);
+        QCOMPARE(backend.flow()->trackPath(), tune);
+        QTest::keyClick(window, Qt::Key_Space);
+        QVERIFY(window->property("paused").toBool());
+
+        // The English title sits under the tune's own, never in the detail line.
+        QCOMPARE(item(playing, "detail")->property("text").toString(),
+                 QString::fromUtf8("夜空のバス") + "  ·  92 BPM  ·  D minor");
+        QCOMPARE(item(playing, "subtitle")->property("text").toString(), QString("The Night Bus"));
+        QVERIFY(item(playing, "subtitle")->isVisible());
+        QCOMPARE(item(playing, "subtitle")->property("hint").toString(), QString::fromUtf8("夜空のバス"));
+
+        // S shows the tune's playlists and, with a recipe, its two ways to be made again.
+        QTest::keyClick(window, Qt::Key_S);
+        auto *savePopup = window->findChild<QObject *>("savePopup");
+        QVERIFY(savePopup);
+        QTRY_VERIFY(savePopup->property("opened").toBool());
+        QCOMPARE(find("saveTitle")->property("text").toString(), QString::fromUtf8("夜空のバス"));
+        QCOMPARE(find("saveTitleEn")->property("text").toString(), QString("The Night Bus"));
+        QQuickItem *exact = nullptr;
+        QTRY_VERIFY((exact = find("regenerateExact")));
+        QVERIFY(exact->isVisible());
+        QVERIFY(find("regenerateVariation")->isVisible());
+        QCOMPARE(server.count("POST /synth"), 0);
+        click(exact);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.flow()->trackPath() != tune, 10000);
+        QCOMPARE(server.count("POST /synth"), 1);
+        QVERIFY(!savePopup->property("opened").toBool());
+
+        // The playlist's own list offers the same for a tune in it.
+        QTest::keyClick(window, Qt::Key_P);
+        QTRY_VERIFY(popup->property("opened").toBool());
+        QQuickItem *regenerate = nullptr;
+        QTRY_VERIFY((regenerate = find("regenerate-0")));
+        QVERIFY(regenerate->isVisible());
+
+        // A variation writes its words again, then renders the new song.
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!popup->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_S);
+        QTRY_VERIFY(savePopup->property("opened").toBool());
+        const qsizetype songs = server.count("POST /lm");
+        const QString exactTune = backend.flow()->trackPath();
+        click(find("regenerateVariation"));
+        QTRY_VERIFY(server.count("POST /lm") > songs);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.flow()->trackPath() != exactTune, 10000);
+        QVERIFY(!savePopup->property("opened").toBool());
+
+        window->close();
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
     void aPlaylistPlaysItsTunesWithoutTheMusicModel() {
         QTemporaryDir dir;
         FakeServer server;

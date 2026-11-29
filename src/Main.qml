@@ -259,9 +259,21 @@ ApplicationWindow {
         id: flowButton
         flat: !highlighted
         focusPolicy: Qt.NoFocus
+        leftPadding: 14
+        rightPadding: 14
         // Material.roundedScale isn't inherited, and takes a binding, not a
         // literal number.
         Material.roundedScale: theme.radius
+        // Material's own background doesn't draw inside an Overlay Popup, so
+        // the accent pill is drawn here: a highlighted button keeps its mint
+        // ground wherever it is, and a plain one shows a hover wash only.
+        background: Rectangle {
+            radius: theme.radius
+            color: flowButton.highlighted ? theme.accent
+                 : flowButton.hovered ? Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.08)
+                 : "transparent"
+            opacity: flowButton.enabled ? (flowButton.down ? 0.8 : flowButton.hovered && flowButton.highlighted ? 0.9 : 1) : 0.4
+        }
         // A highlighted button colors its caption by Material's own rule, not
         // Material.foreground, so it can't read on every accent.
         contentItem: Label {
@@ -609,7 +621,8 @@ ApplicationWindow {
                 elide: Text.ElideRight
                 font.pixelSize: 44
                 font.weight: Font.Bold
-                text: win.flow.inPlaylist ? win.flow.playlistName : (win.genreNames[win.flow.genre] || "")
+                text: win.flow.inPlaylist ? (win.flow.playlistId === "favorites" ? qsTr("Favorites") : win.flow.playlistName)
+                                          : (win.genreNames[win.flow.genre] || "")
             }
             // Which tune of the playlist it is.
             Label {

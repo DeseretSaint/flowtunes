@@ -839,6 +839,7 @@ ApplicationWindow {
                     glyph: win.currentFavorite ? "heart-filled" : "heart"
                     key: "F"
                     active: win.currentFavorite
+                    enabled: win.flow.trackPath !== ""
                     text: win.currentFavorite ? qsTr("Remove from favorites") : qsTr("Add to favorites")
                     onClicked: win.toggleCurrentFavorite()
                 }
@@ -846,6 +847,7 @@ ApplicationWindow {
                     objectName: "saveToPlaylist"
                     glyph: "playlist-add"
                     key: "S"
+                    enabled: win.flow.trackPath !== ""
                     text: qsTr("Save to playlist")
                     onClicked: savePopup.open()
                 }
@@ -1015,9 +1017,12 @@ ApplicationWindow {
                 spacing: 8
 
                 Label {
+                    objectName: "playlistsPaneTitle"
                     Layout.fillWidth: true
                     font.pixelSize: 18
                     font.weight: Font.DemiBold
+                    Layout.preferredHeight: playlistHeader.implicitHeight
+                    verticalAlignment: Text.AlignVCenter
                     text: qsTr("Playlists")
                 }
                 ListView {
@@ -1050,10 +1055,11 @@ ApplicationWindow {
                                 text: modelData.isFavorites ? qsTr("Favorites") : modelData.name
                             }
                             Label {
+                                objectName: "playlistCount-" + modelData.id
                                 Layout.fillWidth: true
                                 font.pixelSize: 11
                                 color: win.muted
-                                text: qsTr("%1 tunes").arg(modelData.count)
+                                text: qsTr("%n tunes", "", modelData.count)
                             }
                         }
                         HoverHandler { id: playlistRowHover }
@@ -1088,6 +1094,8 @@ ApplicationWindow {
                 spacing: 8
 
                 RowLayout {
+                    id: playlistHeader
+                    objectName: "playlistHeaderRow"
                     Layout.fillWidth: true
                     spacing: 8
 
@@ -1100,13 +1108,15 @@ ApplicationWindow {
                         text: playlistsPopup.selected.isFavorites ? qsTr("Favorites") : playlistsPopup.selected.name
                     }
                     Label {
+                        objectName: "playlistTrackCount"
                         font.pixelSize: 12
                         color: win.muted
-                        text: qsTr("%1 tunes").arg(playlistsPopup.selectedTracks.length)
+                        text: qsTr("%n tunes", "", playlistsPopup.selectedTracks.length)
                     }
                     FlowButton {
                         objectName: "playPlaylist"
                         enabled: playlistsPopup.selectedTracks.length > 0
+                        highlighted: true
                         text: qsTr("Play")
                         onClicked: {
                             win.pickPlaylist(playlistsPopup.selectedId, 0)
@@ -1184,6 +1194,7 @@ ApplicationWindow {
                                     text: trackRow.modelData.titleEn
                                 }
                                 Label {
+                                    objectName: "trackMeta-" + trackRow.index
                                     Layout.fillWidth: true
                                     font.pixelSize: 11
                                     color: win.muted
@@ -1194,7 +1205,7 @@ ApplicationWindow {
                                         if (trackRow.modelData.key !== "")
                                             parts.push(trackRow.modelData.key)
                                         if (trackRow.modelData.genre !== "")
-                                            parts.push(trackRow.modelData.genre)
+                                            parts.push(win.genreNames[trackRow.modelData.genre] || trackRow.modelData.genre)
                                         return parts.join("  ·  ")
                                     }
                                 }
@@ -1318,9 +1329,10 @@ ApplicationWindow {
                             text: playlistChoice.modelData.isFavorites ? qsTr("Favorites") : playlistChoice.modelData.name
                         }
                         Label {
+                            objectName: "saveCount-" + playlistChoice.modelData.id
                             font.pixelSize: 11
                             color: win.muted
-                            text: qsTr("%1 tunes").arg(playlistChoice.modelData.count)
+                            text: qsTr("%n tunes", "", playlistChoice.modelData.count)
                         }
                     }
                     HoverHandler { id: choiceHover }

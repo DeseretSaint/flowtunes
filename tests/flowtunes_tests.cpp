@@ -1863,6 +1863,9 @@ private slots:
         QQuickItem *chosen = nullptr;
         QTRY_VERIFY((chosen = find("savePlaylist-" + id)));
         QTRY_VERIFY(chosen->property("checked").toBool());
+        QQuickItem *saveCount = nullptr;
+        QTRY_VERIFY((saveCount = find("saveCount-" + id)));
+        QCOMPARE(saveCount->property("text").toString(), QString("1 tune"));
         QQuickItem *favorites = nullptr;
         QTRY_VERIFY((favorites = find("savePlaylist-favorites")));
         QVERIFY(!favorites->property("checked").toBool());
@@ -1964,12 +1967,16 @@ private slots:
 
         click(customRow);
         QTRY_COMPARE(find("playlistTitle")->property("text").toString(), QString("Late Night"));
+        QTRY_COMPARE(find("playlistTrackCount")->property("text").toString(), QString("2 tunes"));
+        QTRY_COMPARE(find("playlistsPaneTitle")->height(), find("playlistHeaderRow")->height());
         QQuickItem *firstRow = nullptr;
         QTRY_VERIFY((firstRow = find("track-0")));
         QVERIFY(firstRow->isVisible());
         QCOMPARE(find("trackTitle-0")->property("text").toString(), QString::fromUtf8("夜のバス"));
         QCOMPARE(find("trackTitleEn-0")->property("text").toString(), QString("The Night Bus"));
         QVERIFY(find("trackTitleEn-0")->isVisible());
+        QVERIFY(find("trackMeta-0")->property("text").toString().contains("J-Pop"));
+        QVERIFY(!find("trackMeta-0")->property("text").toString().contains("jpop"));
 
         // Play goes to the playing screen, with no music model and no network.
         click(find("playPlaylist"));
@@ -1999,6 +2006,8 @@ private slots:
         QTRY_VERIFY((removeSecond = find("removeTrack-1")));
         click(removeSecond);
         QTRY_COMPARE(backend.playlists()->tracks(id).size(), 1);
+        QTRY_COMPARE(find("playlistTrackCount")->property("text").toString(), QString("1 tune"));
+        QTRY_COMPARE(find("playlistCount-" + id)->property("text").toString(), QString("1 tune"));
 
         // Deleting takes two clicks, and never touches the tunes themselves.
         QQuickItem *removePlaylist = nullptr;

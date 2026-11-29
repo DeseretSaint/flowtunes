@@ -9,8 +9,11 @@
   "%1 of %2": "%1 of %2",
   "%1 of %2 GB": "%1 of %2 GB",
   "%1 on %2": "%1 on %2",
-  "%1 tunes": "%1 tunes",
   "%L1 BPM": "%L1 BPM",
+  "%n tunes": {
+    "one": "%n tune",
+    "other": "%n tunes"
+  },
   "AI Lyrics & Translations": "AI Lyrics & Translations",
   "Acoustic": "Acoustic",
   "Add the tune to your favorites": "Add the tune to your favorites",

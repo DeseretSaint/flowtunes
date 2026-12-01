@@ -17,6 +17,7 @@
 struct ModelMemory {
     double freeGib = -1;
     double totalGib = 0;
+    bool vram = false;
     QHash<QString, double> held;
 };
 
@@ -42,6 +43,7 @@ class Models : public QObject {
     Q_PROPERTY(double needGib READ needGib NOTIFY changed)
     Q_PROPERTY(double freeGib READ freeGib NOTIFY changed)
     Q_PROPERTY(double totalGib READ totalGib NOTIFY changed)
+    Q_PROPERTY(bool memoryIsVram READ memoryIsVram NOTIFY changed)
     // What the model's setup downloads, which is about what removing it frees.
     Q_PROPERTY(double diskGib READ diskGib NOTIFY changed)
     // What the running model holds now, in GiB.
@@ -87,6 +89,7 @@ public:
         double needGib = 0;
         double freeGib = -1;
         double totalGib = 0;
+        bool memoryIsVram = false;
         double diskGib = 0;
         double heldGib = 0;
         QVariantList holders;
@@ -105,7 +108,7 @@ public:
         QVariantList offers;
 
         auto tied() const {
-            return std::tie(state, id, name, vendor, vocals, host, endpoint, reason, needGib, freeGib, totalGib, diskGib, heldGib, holders,
+            return std::tie(state, id, name, vendor, vocals, host, endpoint, reason, needGib, freeGib, totalGib, memoryIsVram, diskGib, heldGib, holders,
                             blockers, blockerIds, phase, doneBytes, totalBytes, rateBytes, sinceMs, loadSeconds, updatable,
                             updateBytes, updating, others, offers);
         }
@@ -117,6 +120,11 @@ public:
     // user's own.
     explicit Models(const QString &stateDirectory = {}, const QString &keyPath = {}, const QString &command = {},
                     const QString &meminfo = {}, QObject *parent = nullptr);
+    ~Models() override {
+        m_process.disconnect(this);
+        m_meter.disconnect(this);
+        m_vramProcess.disconnect(this);
+    }
 
     // The music model to use or offer, from the engine's two files and the
     // memory free: the one picked in the sheet when it's set up, else one
@@ -125,6 +133,9 @@ public:
                               const QString &preferred = {});
     // Free and total memory from /proc/meminfo's text, as the engine counts them.
     static Memory memoryOf(const QByteArray &meminfo);
+    // Free and total VRAM from `nvidia-smi --query-gpu=memory.total,memory.free --format=csv,noheader,nounits`.
+    static Memory vramOf(const QByteArray &output);
+    void setVramCommand(const QString &command) { m_vramCommand = command; m_vramSample = {}; measure(true); }
 
     QString state() const { return m_found.state; }
     QString id() const { return m_found.id; }
@@ -136,6 +147,7 @@ public:
     double needGib() const { return m_found.needGib; }
     double freeGib() const { return m_found.freeGib; }
     double totalGib() const { return m_found.totalGib; }
+    bool memoryIsVram() const { return m_found.memoryIsVram; }
     double diskGib() const { return m_found.diskGib; }
     double heldGib() const { return m_found.heldGib; }
     QVariantList holders() const { return m_found.holders; }
@@ -204,15 +216,18 @@ private:
     QString m_keyPath;
     QString m_command;
     QString m_meminfo;
+    QString m_vramCommand;
     QJsonObject m_status;
     QJsonArray m_list;
     Memory m_memory;
+    Memory m_vramSample;
     Discovery m_found;
     QString m_error;
     QFileSystemWatcher m_watcher;
     QTimer m_debounce;
     QProcess m_process;
     QProcess m_meter;
+    QProcess m_vramProcess;
     QList<QStringList> m_queue;
     QProcess m_hold;
     QString m_held;

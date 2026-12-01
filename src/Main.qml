@@ -408,7 +408,7 @@ ApplicationWindow {
                                     if (offerCard.modelData.downloadGib > 0)
                                         parts.push(qsTr("%1 GB download").arg(win.gb(offerCard.modelData.downloadGib, translator.language)))
                                     if (offerCard.modelData.memoryGib > 0)
-                                        parts.push(qsTr("%1 GB memory").arg(win.gb(offerCard.modelData.memoryGib, translator.language)))
+                                        parts.push((win.models.memoryIsVram ? qsTr("%1 GB VRAM") : qsTr("%1 GB memory")).arg(win.gb(offerCard.modelData.memoryGib, translator.language)))
                                     return parts.join("  ·  ")
                                 }
                             }
@@ -661,7 +661,7 @@ ApplicationWindow {
                 color: win.problem !== "" ? theme.colors.red : win.muted
                 text: win.problem !== "" ? win.problem
                     : win.blocked && win.models.needGib > 0 && win.models.freeGib >= 0
-                        ? qsTr("%1 needs %2 GB of memory to play, and %3 GB is free.").arg(win.models.name)
+                        ? (win.models.memoryIsVram ? qsTr("%1 needs %2 GB of VRAM to play, and %3 GB is free.") : qsTr("%1 needs %2 GB of memory to play, and %3 GB is free.")).arg(win.models.name)
                             .arg(win.gb(win.models.needGib, translator.language)).arg(win.gb(win.models.freeGib, translator.language))
                     : win.blocked ? qsTr("%1 needs the memory %2 is using").arg(win.models.name).arg(win.models.blockers.join(", "))
                     : !win.waiting ? win.clock(win.player ? win.player.position : 0) + " / " + win.clock(win.player ? win.player.duration : 0)
@@ -930,13 +930,13 @@ ApplicationWindow {
                     switch (win.models.state) {
                     case "ready":
                         return !sheet.local ? qsTr("Running on %1, shared over your tailnet.").arg(win.models.host)
-                            : win.models.heldGib > 0 ? qsTr("Running, using %1 GB of memory.").arg(win.gb(win.models.heldGib, language))
+                            : win.models.heldGib > 0 ? (win.models.memoryIsVram ? qsTr("Running, using %1 GB of VRAM.") : qsTr("Running, using %1 GB of memory.")).arg(win.gb(win.models.heldGib, language))
                             : qsTr("Running.")
                     case "starting":
                         return qsTr("Loading…")
                     case "installed":
                     case "blocked":
-                        return win.models.needGib > 0 ? qsTr("Stopped. It starts when you play, and needs %1 GB of memory.").arg(win.gb(win.models.needGib, language))
+                        return win.models.needGib > 0 ? (win.models.memoryIsVram ? qsTr("Stopped. It starts when you play, and needs %1 GB of VRAM.") : qsTr("Stopped. It starts when you play, and needs %1 GB of memory.")).arg(win.gb(win.models.needGib, language))
                             : qsTr("Stopped. It starts when you play.")
                     case "installing":
                         return qsTr("Setting up…")
@@ -960,7 +960,7 @@ ApplicationWindow {
                     const language = translator.language
                     const lines = []
                     if (win.models.totalGib > 0 && win.models.freeGib >= 0)
-                        lines.push(qsTr("This machine has %1 GB of memory, and %2 GB is free.")
+                        lines.push((win.models.memoryIsVram ? qsTr("This machine has %1 GB of VRAM, and %2 GB is free.") : qsTr("This machine has %1 GB of memory, and %2 GB is free."))
                                    .arg(win.gb(win.models.totalGib, language)).arg(win.gb(win.models.freeGib, language)))
                     if (win.models.holders.length > 0)
                         lines.push(qsTr("Running now: %1").arg(win.holding(language)))

@@ -9,6 +9,7 @@
 #include <QStandardPaths>
 #include <QUrl>
 #include <algorithm>
+#include <cmath>
 
 namespace {
 
@@ -27,7 +28,8 @@ Models::Models(const QString &stateDirectory, const QString &keyPath, const QStr
       m_directory(!stateDirectory.isEmpty() ? stateDirectory : QDir::homePath() + "/.local/state/omarchy/agent-local"),
       m_keyPath(!keyPath.isEmpty() ? keyPath : QDir::homePath() + "/.config/omarchy/agent-local/key"),
       m_command(!command.isEmpty() ? command : QStandardPaths::findExecutable("omarchy-models")),
-      m_meminfo(!meminfo.isEmpty() ? meminfo : "/proc/meminfo") {
+      m_meminfo(!meminfo.isEmpty() ? meminfo : "/proc/meminfo"),
+      m_vramCommand(QStandardPaths::findExecutable("nvidia-smi")) {
     // The engine replaces its files whole, which drops a file watch, so the
     // watch is armed again after every change.
     m_debounce.setSingleShot(true);
@@ -72,6 +74,20 @@ Models::Models(const QString &stateDirectory, const QString &keyPath, const QStr
         rediscover();
     });
 
+    connect(&m_vramProcess, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
+        if (code != 0 || status != QProcess::NormalExit)
+            return;
+        const Memory parsed = vramOf(m_vramProcess.readAllStandardOutput());
+        if (parsed.totalGib > 0) {
+            m_vramSample = parsed;
+            if (m_memory.vram) {
+                m_memory.totalGib = parsed.totalGib;
+                m_memory.freeGib = parsed.freeGib;
+                rediscover();
+            }
+        }
+    });
+
     reload();
     // The engine's list is rewritten after package updates; refreshing once
     // here means a newly installed engine's models show without a restart.
@@ -104,6 +120,31 @@ Models::Memory Models::memoryOf(const QByteArray &meminfo) {
     return memory;
 }
 
+Models::Memory Models::vramOf(const QByteArray &output) {
+    Memory best;
+    for (const QByteArray &raw : output.split('\n')) {
+        const QByteArray line = raw.trimmed();
+        if (line.isEmpty())
+            continue;
+        const QList<QByteArray> parts = line.split(',');
+        if (parts.size() < 2)
+            continue;
+        bool okTotal = false, okFree = false;
+        const double totalMib = parts[0].trimmed().toDouble(&okTotal);
+        const double freeMib = parts[1].trimmed().toDouble(&okFree);
+        if (!okTotal || !okFree || totalMib <= 0 || freeMib < 0)
+            continue;
+        const double total = std::round((totalMib / 1024.0) * 10) / 10;
+        const double free = std::round(std::min(total, freeMib / 1024.0) * 10) / 10;
+        if (total > best.totalGib) {
+            best.totalGib = total;
+            best.freeGib = free;
+            best.vram = true;
+        }
+    }
+    return best;
+}
+
 Models::Discovery Models::discover(const QJsonObject &status, const QJsonArray &list, bool engine, const Memory &memory,
                                    const QString &preferred) {
     Discovery found;
@@ -111,8 +152,11 @@ Models::Discovery Models::discover(const QJsonObject &status, const QJsonArray &
         found.state = "noEngine";
         return found;
     }
-    found.freeGib = memory.freeGib;
-    found.totalGib = memory.totalGib > 0 ? memory.totalGib : status.value("ram_total_gib").toDouble();
+    const bool vram = memory.vram || status.value("vram_total_gib").toDouble() > 0;
+    found.memoryIsVram = vram;
+    found.freeGib = memory.freeGib >= 0 ? memory.freeGib : (vram && status.contains("vram_free_gib") ? status.value("vram_free_gib").toDouble() : -1);
+    found.totalGib = memory.totalGib > 0 ? memory.totalGib
+                     : (vram ? status.value("vram_total_gib").toDouble() : status.value("ram_total_gib").toDouble());
 
     QHash<QString, QJsonObject> listed;
     for (const QJsonValue &value : list)
@@ -143,7 +187,10 @@ Models::Discovery Models::discover(const QJsonObject &status, const QJsonArray &
 
     const auto heldBy = [&](const QJsonObject &row) {
         const QString id = row.value("id").toString();
-        return memory.held.contains(id) ? memory.held.value(id) : row.value("observed").toObject().value("ram_used_gib").toDouble();
+        if (memory.held.contains(id))
+            return memory.held.value(id);
+        const QJsonObject observed = row.value("observed").toObject();
+        return vram ? observed.value("gpu_used_gib").toDouble() : observed.value("ram_used_gib").toDouble();
     };
     const auto other = [](const QJsonObject &row) {
         return QVariantMap{{"id", row.value("id").toString()}, {"name", row.value("name").toString(row.value("id").toString())},
@@ -237,8 +284,10 @@ Models::Discovery Models::discover(const QJsonObject &status, const QJsonArray &
     found.host = row.value("host").toString();
     found.endpoint = row.value("endpoint").toString();
     found.needGib = card.value("memory_gib").toDouble();
-    if (found.needGib <= 0)
-        found.needGib = row.value("observed").toObject().value("ram_used_gib").toDouble();
+    if (found.needGib <= 0) {
+        const QJsonObject observed = row.value("observed").toObject();
+        found.needGib = vram ? observed.value("gpu_used_gib").toDouble() : observed.value("ram_used_gib").toDouble();
+    }
     found.diskGib = card.value("download_gib").toDouble();
     const QJsonObject update = row.value("update").toObject();
     found.updatable = !update.isEmpty() && found.host.isEmpty();
@@ -429,10 +478,25 @@ void Models::use(const QString &id) {
 void Models::checkMemory() { measure(true); }
 
 void Models::measure(bool always) {
-    QFile meminfo(m_meminfo);
-    const Memory now = memoryOf(meminfo.open(QIODevice::ReadOnly) ? meminfo.readAll() : QByteArray());
-    m_memory.freeGib = now.freeGib;
-    m_memory.totalGib = now.totalGib;
+    const double vramTotal = m_status.value("vram_total_gib").toDouble();
+    if (vramTotal > 0) {
+        m_memory.vram = true;
+        if (m_vramSample.vram && m_vramSample.totalGib > 0) {
+            m_memory.totalGib = m_vramSample.totalGib;
+            m_memory.freeGib = m_vramSample.freeGib;
+        } else {
+            m_memory.totalGib = std::round(vramTotal * 10) / 10;
+            m_memory.freeGib = std::round(std::max(0.0, m_status.value("vram_free_gib").toDouble()) * 10) / 10;
+        }
+        if (!m_vramCommand.isEmpty() && m_vramProcess.state() == QProcess::NotRunning)
+            m_vramProcess.start(m_vramCommand, {"--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits"});
+    } else {
+        m_memory.vram = false;
+        QFile meminfo(m_meminfo);
+        const Memory now = memoryOf(meminfo.open(QIODevice::ReadOnly) ? meminfo.readAll() : QByteArray());
+        m_memory.freeGib = now.freeGib;
+        m_memory.totalGib = now.totalGib;
+    }
     // What the running models hold is asked of the engine when asked for,
     // and when which models run changes, not at every status the engine writes.
     QStringList running;

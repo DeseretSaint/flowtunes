@@ -1674,6 +1674,49 @@ private slots:
         QCoreApplication::removeTranslator(&translator);
     }
 
+    void discreteGpuMeasuresFreeVramInsteadOfRam() {
+        const Models::Memory parsed = Models::vramOf("8151, 4096\n24463, 24043\n");
+        QVERIFY(parsed.vram);
+        QCOMPARE(parsed.totalGib, 23.9);
+        QCOMPARE(parsed.freeGib, 23.5);
+
+        QTemporaryDir dir;
+        const QString state = dir.path() + "/engine-state";
+        QDir().mkpath(state);
+        write(state + "/status.json", R"({
+            "ram_total_gib": 125.2,
+            "vram_total_gib": 23.9,
+            "vram_free_gib": 1.0,
+            "models": {
+                "inkling": {"kind": "text", "name": "Inkling 2 Mini", "unit": "active", "observed": {"ram_used_gib": 1.9, "gpu_used_gib": 22.9}},
+                "ace": {"kind": "music", "name": "ACE-Step 1.5 Turbo", "unit": "inactive", "fits": false, "fit_reason": "Not enough memory"}
+            }
+        })");
+        write(state + "/list.json", R"([
+            {"id": "inkling", "kind": "text", "available": true, "memory_gib": 23.3, "memory_kind": "vram"},
+            {"id": "ace", "kind": "music", "name": "ACE-Step 1.5 Turbo", "available": true, "memory_gib": 8, "memory_kind": "vram"}
+        ])");
+        write(dir.path() + "/meminfo", "MemTotal:       131072000 kB\nMemAvailable:   117440512 kB\n");
+        const QString fakeSmi = dir.path() + "/nvidia-smi";
+        write(fakeSmi, "#!/bin/sh\necho '24463, 1024'\n");
+        QFile::setPermissions(fakeSmi, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        Models models(state, state + "/key", fakeEngine(dir.path()), dir.path() + "/meminfo");
+        models.setVramCommand(fakeSmi);
+        QVERIFY(models.memoryIsVram());
+        QCOMPARE(models.totalGib(), 23.9);
+        QTRY_COMPARE(models.freeGib(), 1.0);
+        QCOMPARE(models.state(), QString("blocked"));
+        QCOMPARE(models.needGib(), 8.0);
+        QCOMPARE(models.blockers(), QStringList{"Inkling 2 Mini"});
+
+        write(fakeSmi, "#!/bin/sh\necho '24463, 24043'\n");
+        models.checkMemory();
+        QTRY_COMPARE(models.freeGib(), 23.5);
+        QCOMPARE(models.state(), QString("installed"));
+        QSettings().remove("model");
+    }
+
 private:
     QByteArray m_tone;
 };

@@ -75,14 +75,31 @@ Models::Models(const QString &stateDirectory, const QString &keyPath, const QStr
     });
 
     connect(&m_vramProcess, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
-        if (code != 0 || status != QProcess::NormalExit)
-            return;
-        const Memory parsed = vramOf(m_vramProcess.readAllStandardOutput());
+        const Memory parsed = (code == 0 && status == QProcess::NormalExit)
+                                  ? vramOf(m_vramProcess.readAllStandardOutput())
+                                  : Memory{};
         if (parsed.totalGib > 0) {
             m_vramSample = parsed;
             if (m_memory.vram) {
                 m_memory.totalGib = parsed.totalGib;
                 m_memory.freeGib = parsed.freeGib;
+                rediscover();
+            }
+        } else if (m_vramSample.totalGib > 0) {
+            m_vramSample = {};
+            if (m_memory.vram) {
+                m_memory.totalGib = std::round(m_status.value("vram_total_gib").toDouble() * 10) / 10;
+                m_memory.freeGib = std::round(std::max(0.0, m_status.value("vram_free_gib").toDouble()) * 10) / 10;
+                rediscover();
+            }
+        }
+    });
+    connect(&m_vramProcess, &QProcess::errorOccurred, this, [this] {
+        if (m_vramSample.totalGib > 0) {
+            m_vramSample = {};
+            if (m_memory.vram) {
+                m_memory.totalGib = std::round(m_status.value("vram_total_gib").toDouble() * 10) / 10;
+                m_memory.freeGib = std::round(std::max(0.0, m_status.value("vram_free_gib").toDouble()) * 10) / 10;
                 rediscover();
             }
         }
@@ -398,6 +415,25 @@ QByteArray Models::key() const {
 }
 
 void Models::start() {
+    if (m_found.state != "installed")
+        return;
+    if (m_memory.vram && !m_vramCommand.isEmpty()) {
+        QProcess probe;
+        probe.start(m_vramCommand, {"--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits"});
+        if (probe.waitForFinished(1000) && probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0) {
+            const Memory parsed = vramOf(probe.readAllStandardOutput());
+            if (parsed.totalGib > 0) {
+                m_vramSample = parsed;
+                m_memory.totalGib = parsed.totalGib;
+                m_memory.freeGib = parsed.freeGib;
+            }
+        } else {
+            m_vramSample = {};
+            m_memory.totalGib = std::round(m_status.value("vram_total_gib").toDouble() * 10) / 10;
+            m_memory.freeGib = std::round(std::max(0.0, m_status.value("vram_free_gib").toDouble()) * 10) / 10;
+        }
+        rediscover();
+    }
     if (m_found.state == "installed")
         run({{"start", m_found.id}});
 }

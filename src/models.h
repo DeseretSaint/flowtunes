@@ -18,6 +18,8 @@ struct ModelMemory {
     double freeGib = -1;
     double totalGib = 0;
     bool vram = false;
+    double ramFreeGib = -1;
+    double ramTotalGib = 0;
     QHash<QString, double> held;
 };
 
@@ -135,7 +137,15 @@ public:
     static Memory memoryOf(const QByteArray &meminfo);
     // Free and total VRAM from `nvidia-smi --query-gpu=memory.total,memory.free --format=csv,noheader,nounits`.
     static Memory vramOf(const QByteArray &output);
-    void setVramCommand(const QString &command) { m_vramCommand = command; m_vramSample = {}; measure(true); }
+    void setVramCommand(const QString &command) {
+        if (m_vramProcess.state() != QProcess::NotRunning) {
+            m_vramProcess.kill();
+            m_vramProcess.waitForFinished(500);
+        }
+        m_vramCommand = command;
+        m_vramSample = {};
+        measure(true);
+    }
 
     QString state() const { return m_found.state; }
     QString id() const { return m_found.id; }

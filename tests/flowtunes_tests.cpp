@@ -1675,10 +1675,11 @@ private slots:
     }
 
     void discreteGpuMeasuresFreeVramInsteadOfRam() {
-        const Models::Memory parsed = Models::vramOf("8151, 4096\n24463, 24043\n");
+        const Models::Memory parsed = Models::vramOf("24463, 24043\n");
         QVERIFY(parsed.vram);
         QCOMPARE(parsed.totalGib, 23.9);
         QCOMPARE(parsed.freeGib, 23.5);
+        QCOMPARE(Models::vramOf("8151, 4096\n24463, 24043\n").totalGib, 0.0);
 
         QTemporaryDir dir;
         const QString state = dir.path() + "/engine-state";
@@ -1686,10 +1687,11 @@ private slots:
         write(state + "/status.json", R"({
             "ram_total_gib": 125.2,
             "vram_total_gib": 23.9,
-            "vram_free_gib": 1.0,
+            "vram_free_gib": 2.0,
+            "vram_device": "GPU-1111",
             "models": {
-                "inkling": {"kind": "text", "name": "Inkling 2 Mini", "unit": "active", "observed": {"ram_used_gib": 1.9, "gpu_used_gib": 22.9}},
-                "ace": {"kind": "music", "name": "ACE-Step 1.5 Turbo", "unit": "inactive", "fits": false, "fit_reason": "Not enough memory"}
+                "inkling": {"kind": "text", "memory_kind": "vram", "name": "Inkling 2 Mini", "unit": "active", "observed": {"ram_used_gib": 1.9, "gpu_used_gib": 22.9}},
+                "ace": {"kind": "music", "memory_kind": "vram", "name": "ACE-Step 1.5 Turbo", "unit": "inactive", "fits": false, "fit_reason": "Not enough memory"}
             }
         })");
         write(state + "/list.json", R"([

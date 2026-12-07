@@ -336,6 +336,54 @@ struct FakeLlm : QObject {
     QString origin() const { return QString("http://127.0.0.1:%1/v1").arg(server.serverPort()); }
 };
 
+// The text model on this machine, holding the card: /health says whether it
+// is loaded, /unload asks it to let go, and a generation running makes it
+// refuse with a 409 rather than be interrupted.
+struct FakeStrata : QObject {
+    QTcpServer server;
+    QStringList requests;
+    bool loaded = true;
+    // Unloads to refuse with a 409 before it accepts one.
+    int refuses = 0;
+
+    FakeStrata() {
+        server.listen(QHostAddress::LocalHost);
+        connect(&server, &QTcpServer::newConnection, this, [this] {
+            while (QTcpSocket *socket = server.nextPendingConnection()) {
+                auto buffer = std::make_shared<QByteArray>();
+                connect(socket, &QTcpSocket::readyRead, socket, [this, socket, buffer] {
+                    *buffer += socket->readAll();
+                    const qsizetype end = buffer->indexOf("\r\n\r\n");
+                    if (end < 0)
+                        return;
+                    const QList<QByteArray> request = buffer->left(end).split('\n').first().split(' ');
+                    const QString path = request.value(1);
+                    requests << request.value(0) + " " + path;
+                    QByteArray body = "{}";
+                    int status = 200;
+                    if (path == "/health")
+                        body = QJsonDocument(QJsonObject{{"status", "ok"}, {"service", "strata"}, {"loaded", loaded}}).toJson();
+                    else if (path == "/unload") {
+                        if (refuses-- > 0)
+                            status = 409;  // a generation is active
+                        else
+                            loaded = false;
+                    }
+                    const QByteArray head = status == 200 ? QByteArray("HTTP/1.1 200 OK") : QByteArray("HTTP/1.1 409 Conflict");
+                    socket->write(head + "\r\nContent-Length: " + QByteArray::number(body.size())
+                                  + "\r\nConnection: close\r\n\r\n" + body);
+                    socket->disconnectFromHost();
+                    buffer->clear();
+                });
+                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            }
+        });
+    }
+
+    int count(const QString &request) const { return requests.count(request); }
+    QString origin() const { return QString("http://127.0.0.1:%1").arg(server.serverPort()); }
+};
+
 // An engine state folder with one music model in `unit` at `origin`, and a key.
 void engineWith(const QString &folder, const QString &unit, const QString &origin) {
     QDir().mkpath(folder);
@@ -409,6 +457,16 @@ private slots:
         QVERIFY(Genres::language("jazz").isEmpty());
         QCOMPARE(Flow::sungLines("[Intro]\n\n[Instrumental]"), 0);
         QCOMPARE(Flow::sungLines("[Verse]\nOne line\n And another\n\n[Chorus]\nA third"), 3);
+    }
+
+    void theJapaneseGenreCarriesItsOwnSongwritingBrief() {
+        // J-Pop chases one channel's polished late-night sound, so its lyricist
+        // gets songwriting notes of its own; every other genre follows the
+        // generic prompt.
+        QVERIFY(Genres::brief("jpop").size() > 200);
+        for (const Genre &genre : Genres::all())
+            if (genre.id != "jpop")
+                QVERIFY2(Genres::brief(genre.id).isEmpty(), qPrintable(genre.id));
     }
 
     void modelsFindTheMusicModel() {
@@ -569,6 +627,51 @@ private slots:
         QFile asked(dir.path() + "/asked");
         QVERIFY(asked.open(QIODevice::ReadOnly));
         QCOMPARE(asked.readAll(), QByteArray("stop llm\nstart ace-step\n"));
+    }
+
+    // The card is asked to be free before the music model starts, the way a
+    // launcher clears it for a game: a loaded text model is asked to unload,
+    // and the start goes out once it has let go.
+    void aLoadedTextModelIsUnloadedBeforeTheMusicModelStarts() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        engineWith(dir.path(), "inactive", "http://127.0.0.1:1");
+        FakeStrata strata;
+        Models models(dir.path(), dir.path() + "/key", fakeEngine(dir.path()), {}, strata.origin());
+        models.start();
+        QTRY_COMPARE_WITH_TIMEOUT(strata.count("POST /unload"), 1, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(lines(dir.path() + "/asked"), 1, 15000);
+        QVERIFY(strata.count("GET /health") >= 2);
+    }
+
+    // A text model not holding the card is left alone, and the start goes out
+    // at once.
+    void anIdleTextModelIsLeftAlone() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        engineWith(dir.path(), "inactive", "http://127.0.0.1:1");
+        FakeStrata strata;
+        strata.loaded = false;
+        Models models(dir.path(), dir.path() + "/key", fakeEngine(dir.path()), {}, strata.origin());
+        models.start();
+        QTRY_COMPARE_WITH_TIMEOUT(lines(dir.path() + "/asked"), 1, 15000);
+        QCOMPARE(strata.count("POST /unload"), 0);
+        QVERIFY(strata.count("GET /health") >= 1);
+    }
+
+    // A generation running makes /unload refuse; the ask is repeated until it
+    // lets go, and never interrupts the generation.
+    void aBusyTextModelIsAskedAgainUntilItLetsGo() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        engineWith(dir.path(), "inactive", "http://127.0.0.1:1");
+        FakeStrata strata;
+        strata.refuses = 1;
+        Models models(dir.path(), dir.path() + "/key", fakeEngine(dir.path()), {}, strata.origin());
+        models.start();
+        QTRY_COMPARE_WITH_TIMEOUT(strata.count("POST /unload"), 2, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(lines(dir.path() + "/asked"), 1, 15000);
+        QVERIFY(!strata.loaded);
     }
 
     void modelsAreStoppedUpdatedRemovedAndSwapped() {

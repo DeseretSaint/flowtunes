@@ -4,11 +4,13 @@
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QNetworkAccessManager>
 #include <QObject>
 #include <QProcess>
 #include <QStringList>
 #include <QTimer>
 #include <QVariantList>
+#include <functional>
 #include <tuple>
 
 // Memory as the engine weighs it, in GiB: free is what's available plus what
@@ -114,9 +116,11 @@ public:
 
     // The engine's state folder, its key file, the command that drives it,
     // and where the kernel says how much memory is free; empty means the
-    // user's own.
+    // user's own. `strataUrl` is the text model's endpoint the lyricist
+    // speaks to — a URL handed in wins over the environment and the
+    // settings — which a start asks to unload first when it holds the card.
     explicit Models(const QString &stateDirectory = {}, const QString &keyPath = {}, const QString &command = {},
-                    const QString &meminfo = {}, QObject *parent = nullptr);
+                    const QString &meminfo = {}, const QString &strataUrl = {}, QObject *parent = nullptr);
 
     // The music model to use or offer, from the engine's two files and the
     // memory free: the one picked in the sheet when it's set up, else one
@@ -199,6 +203,12 @@ private:
     // Holds the model in use through the engine for as long as the app runs,
     // so another app quitting leaves it running.
     void hold();
+    // Asks the text model holding the card to unload before a start — the
+    // way a launcher clears it for a game — and runs `then` once it has let
+    // go or the deadline passes.
+    void roomForStrata(std::function<void()> then);
+    void strataProbe();
+    void finishStrata();
 
     QString m_directory;
     QString m_keyPath;
@@ -218,4 +228,12 @@ private:
     QString m_held;
     // The models running here when memory was last measured.
     QStringList m_running;
+    // The text model's endpoint at its root — the origin of the URL the
+    // lyricist speaks to — and the ask to let the card go. Empty when
+    // nothing is known of it, and a start then goes straight out.
+    QString m_strataUrl;
+    QNetworkAccessManager m_net;
+    QTimer m_strataTimer;
+    std::function<void()> m_strataThen;
+    int m_strataPolls = 0;
 };

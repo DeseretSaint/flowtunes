@@ -59,15 +59,19 @@ public:
     QString lastError() const { return m_lastError; }
 
     // A model that has stopped answering fails the tune rather than hanging
-    // the flow; the two paths wait different lengths.
-    int composeTimeoutMs = 15000;
-    int translateTimeoutMs = 8000;
+    // the flow; the two paths wait different lengths. A reasoning model on
+    // this machine thinks before it writes, and the keeper's turns queue
+    // ahead, so a whole song can take the better part of three minutes.
+    int composeTimeoutMs = 180000;
+    int translateTimeoutMs = 60000;
 
     // Writes a song in the genre's language, with the original script, a
     // Hepburn romaji line-for-line, and both titles. `language` is a tag the
     // way a locale writes one ("ja"); an empty one means the genre's own.
+    // `brief` carries the genre's songwriting notes of its own, when it has
+    // them; empty means the generic prompt stands.
     void compose(const QString &genreName, const QString &caption, const QString &language,
-                 std::function<void(const Written &)> done);
+                 std::function<void(const Written &)> done, const QString &brief = {});
     // The romaji and Japanese of a name, and its English. A name that is
     // already English, or only vocalizing, comes back with an empty titleEn.
     void translateTitle(const QString &title, const QString &language,

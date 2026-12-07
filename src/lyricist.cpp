@@ -79,6 +79,10 @@ QJsonObject chatRequest(const QString &model, const QString &system, const QStri
     request["messages"] = QJsonArray{systemMessage, userMessage};
     request["temperature"] = temperature;
     request["max_tokens"] = maxTokens;
+    // A reasoning model on this machine spends three quarters of the token
+    // ceiling thinking before it writes; a low effort asks it to think less
+    // and leaves more of the ceiling for the song itself.
+    request["reasoning_effort"] = QStringLiteral("low");
     request["stream"] = false;
     return request;
 }
@@ -329,7 +333,7 @@ void Lyricist::setAllGenres(bool allGenres)
 }
 
 void Lyricist::compose(const QString &genreName, const QString &caption, const QString &language,
-                       std::function<void(const Written &)> done)
+                       std::function<void(const Written &)> done, const QString &brief)
 {
     const auto refuse = [this, &done](const QString &why) {
         Written written;
@@ -346,8 +350,14 @@ void Lyricist::compose(const QString &genreName, const QString &caption, const Q
     if (!configured())
         return refuse(m_lastError.isEmpty() ? QStringLiteral("No language model is configured.") : m_lastError);
 
-    const QString system = QStringLiteral(
-        "You write original lyrics for a music generator. Write a song in %1 in the genre \"%2\".\n"
+    QString system = QStringLiteral(
+        "You write original lyrics for a music generator. Write a song in %1 in the genre \"%2\".\n")
+        .arg(spokenLanguage(language), genreName.trimmed().isEmpty() ? QStringLiteral("music") : genreName);
+    // A genre with songwriting notes of its own gets them between the task
+    // and the format it must answer in.
+    if (!brief.trimmed().isEmpty())
+        system += QStringLiteral("\n%1\n").arg(brief.trimmed());
+    system += QStringLiteral(
         "Answer with one JSON object and nothing else, with exactly these string keys:\n"
         "\"title_romaji\": the title in Hepburn romaji, Latin letters only,\n"
         "\"title_ja\": the title in the song's own script,\n"
@@ -356,15 +366,14 @@ void Lyricist::compose(const QString &genreName, const QString &caption, const Q
         "such as [Verse 1] and [Chorus] alone on their lines,\n"
         "\"lyrics_ja\": the same song in its own script, with the same line breaks and tags.\n"
         "Write at least sixteen sung lines, with verses, a chorus and a bridge. The words must be your own. "
-        "Never explain, never translate the lyrics into English, and never use markdown.")
-        .arg(spokenLanguage(language), genreName.trimmed().isEmpty() ? QStringLiteral("music") : genreName);
+        "Never explain, never translate the lyrics into English, and never use markdown.");
 
     const QString user = QStringLiteral("Genre: %1\nThe music sounds like: %2\nLanguage: %3\nWrite the song now.")
         .arg(genreName.trimmed().isEmpty() ? QStringLiteral("music") : genreName,
              caption.trimmed().isEmpty() ? QStringLiteral("a song") : caption,
              spokenLanguage(language));
 
-    QNetworkReply *reply = post(m_network, m_url, m_key, chatRequest(m_model, system, user, 0.9, 1600),
+    QNetworkReply *reply = post(m_network, m_url, m_key, chatRequest(m_model, system, user, 0.9, 6400),
                                 composeTimeoutMs);
     QPointer<Lyricist> self(this);
     connect(reply, &QNetworkReply::finished, this, [self, reply, done = std::move(done)] {
@@ -440,7 +449,7 @@ void Lyricist::translateTitle(const QString &title, const QString &language,
     const QString user = QStringLiteral("Title: %1\nLanguage: %2")
         .arg(name, language.trimmed().isEmpty() ? QStringLiteral("unknown") : language.trimmed());
 
-    QNetworkReply *reply = post(m_network, m_url, m_key, chatRequest(m_model, system, user, 0.2, 300),
+    QNetworkReply *reply = post(m_network, m_url, m_key, chatRequest(m_model, system, user, 0.2, 1600),
                                 translateTimeoutMs);
     QPointer<Lyricist> self(this);
     connect(reply, &QNetworkReply::finished, this, [self, reply, name, done = std::move(done)] {

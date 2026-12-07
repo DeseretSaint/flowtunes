@@ -23,6 +23,9 @@ struct Genre {
     // The language its sung tunes are in, when it isn't the desktop's, as a
     // tag the way a locale writes one: "ja".
     QString language;
+    // Songwriting notes the lyricist follows when it writes this genre's own
+    // words; empty means the generic prompt stands.
+    QString brief;
 };
 
 namespace Genres {
@@ -34,6 +37,8 @@ QString name(const QString &id);
 // The language its sung tunes are in whoever sings them: the desktop's when
 // the genre says nothing.
 QString language(const QString &id);
+// The songwriting notes its lyricist follows, when the genre has them.
+QString brief(const QString &id);
 // What the music model is asked for: the genre's sound with two of its
 // turns, without a voice, or with lyrics as a song of the genre with one.
 QString caption(const QString &id, QRandomGenerator &random, bool lyrics = false);

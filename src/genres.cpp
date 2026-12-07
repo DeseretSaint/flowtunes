@@ -60,12 +60,14 @@ const QList<Genre> &all() {
           "soft flute melody", "slow rolling bassline", "sunset beach mood"},
          {"Smoky", "Sunlit", "Slow", "Hazy", "Drifting", "Warm", "Low", "Golden", "Faded", "Coastal"},
          {"Bazaar", "Shoreline", "Caravan", "Veranda", "Lagoon", "Dusk", "Courtyard", "Breeze", "Market", "Haze"}},
-        {"jpop", "J-Pop", "chill J-pop, bright piano and clean electric guitar, warm R&B-tinged chords, melodic bass, soft live drums, stylish and emotive",
-         "chill J-pop song, expressive Japanese female vocals, catchy sung hook, warm R&B-tinged chords, soft live drums",
-         {"sparkling piano intro", "clean funky guitar riff", "warm Rhodes chords", "punchy chorus lift", "melodic bass groove",
-          "gentle brushy drums", "dreamy breakdown", "city pop guitar accents", "shimmering synth pad", "hooky vocal refrain"},
-         {"Chill", "Stylish", "Dreamy", "Neon", "Gentle", "Golden", "Breezy", "Tender", "Bright", "Mellow"},
-         {"Tokyo", "Rooftop", "Midnight", "Bicycle", "Season", "Window", "Train", "Skyline", "Rain", "Nightfall"}, "ja"},
+        {"jpop", "J-Pop", "chill J-pop R&B, mid-tempo 95-105 BPM, night-city groove, minor-key and bittersweet, warm Rhodes electric piano, plucked melodic bass, muted clean electric guitar, crisp soft drums, silky night pads, stylish and emotive",
+         "chill J-pop R&B song, breathy expressive Japanese female vocals, catchy bilingual hook with English phrases, warm R&B-tinged minor chords, crisp soft drums, layered chorus harmonies, polished and intimate",
+         {"warm Rhodes electric piano chords", "melodic plucked bass groove", "muted clean electric guitar", "crisp snap-snare drums",
+          "night-city neon pads", "silky layered chorus harmonies", "gentle vocal chops", "glockenspiel sparkle",
+          "smoky late-night keys", "hooky vocal refrain"},
+         {"Chill", "Bittersweet", "Dreamy", "Nocturnal", "Velvet", "Smoky", "Gentle", "Golden", "Cool", "Tender"},
+         {"Tokyo", "Midnight", "Rooftop", "Nightfall", "Bicycle", "Train", "Skyline", "Rain", "Polaris", "Neon"}, "ja",
+         "Write it like a polished chill J-pop R&B song from a stylish late-night Japanese playlist: cool, bittersweet, nocturnal and intimate, in a minor key. Japanese lyrics with English woven in — the hook and usually the title are a short English phrase that repeats, like 'Night Walker' or 'My Polaris'. Pick one concrete image world and stay inside it: cigarette smoke and neon, candlelight, rain on glass, a red scarf, moonlight and constellations, an empty classroom, a phone screen at midnight. Address one 'kimi' from start to finish. Keep lines short and singable, ending on open vowels. Build the hook from two to four words that repeat and answer each other, with a call-and-response feel and soft 'ooh' and 'ah' harmonies under the chorus. Tell one small story — a pinky promise, a last cigarette, a message never sent — not vague mood words. Structure: a short ad-libbed intro, verse, pre-chorus lift, chorus carrying the English catchphrase, verse two, chorus, bridge, final chorus. The title is one to three words, usually the English catchphrase itself."},
         {"postrock", "Post-Rock", "post-rock, clean delayed electric guitars, slow build, wide and cinematic, emotional",
          "post-rock song with vocals, emotional sung verses, delayed guitars, slow build",
          {"tremolo-picked guitar crescendo", "soft piano opening", "swelling strings", "steady driving drums", "shimmering reverb",
@@ -108,6 +110,13 @@ QString language(const QString &id) {
     for (const Genre &genre : all())
         if (genre.id == id)
             return genre.language;
+    return {};
+}
+
+QString brief(const QString &id) {
+    for (const Genre &genre : all())
+        if (genre.id == id)
+            return genre.brief;
     return {};
 }
 

@@ -623,6 +623,44 @@ private slots:
         QCOMPARE(changed.count(), 0);
     }
 
+    void aGenreBriefSteersTheLyricist() {
+        // A genre's songwriting notes ride in the system prompt, between the
+        // task and the format it must answer in.
+        FakeModel model;
+        model.content = songJson();
+        Lyricist lyricist({model.url(), QString(), QString()});
+        WrittenAnswer answer;
+        lyricist.compose("J-Pop", "vocal j-pop song", "ja",
+                         [&](const Lyricist::Written &written) {
+            answer.called = true;
+            answer.written = written;
+        }, QStringLiteral("night-city brief, bilingual hooks"));
+        QTRY_VERIFY_WITH_TIMEOUT(answer.called, 5000);
+        QVERIFY2(answer.written.ok, qPrintable(answer.written.error));
+        QCOMPARE(model.requests, 1);
+        const QString system = model.lastBody().value(QStringLiteral("messages")).toArray()
+                                   .at(0).toObject().value(QStringLiteral("content")).toString();
+        QVERIFY(system.contains(QStringLiteral("night-city brief, bilingual hooks")));
+        QVERIFY(system.indexOf(QStringLiteral("night-city brief")) > system.indexOf(QStringLiteral("genre \"J-Pop\"")));
+        QVERIFY(system.indexOf(QStringLiteral("night-city brief")) < system.indexOf(QStringLiteral("Answer with one JSON object")));
+    }
+
+    void aGenreWithoutABriefKeepsTheGenericPrompt() {
+        FakeModel model;
+        model.content = songJson();
+        Lyricist lyricist({model.url(), QString(), QString()});
+        WrittenAnswer answer;
+        lyricist.compose("J-Pop", "vocal j-pop song", "ja", [&](const Lyricist::Written &written) {
+            answer.called = true;
+            answer.written = written;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(answer.called, 5000);
+        QVERIFY2(answer.written.ok, qPrintable(answer.written.error));
+        const QString system = model.lastBody().value(QStringLiteral("messages")).toArray()
+                                   .at(0).toObject().value(QStringLiteral("content")).toString();
+        QVERIFY(!system.contains(QStringLiteral("night-city brief")));
+    }
+
     void composeReadsAFencedAnswer() {
         FakeModel model;
         model.content = QStringLiteral("```json\n") + songJson() + QStringLiteral("\n```");

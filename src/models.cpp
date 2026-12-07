@@ -4,6 +4,8 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QRegularExpression>
 #include <QSettings>
 #include <QStandardPaths>
@@ -19,15 +21,19 @@ QJsonDocument readJson(const QString &path) {
 
 bool isMusic(const QJsonObject &row) { return row.value("kind").toString() == "music"; }
 
+// Two seconds between asks of the text model, and a deadline of asks: a busy
+// one is simply asked again, and the start goes out when the deadline passes.
+constexpr int strataDeadline = 45;
+
 } // namespace
 
 Models::Models(const QString &stateDirectory, const QString &keyPath, const QString &command, const QString &meminfo,
-               QObject *parent)
+               const QString &strataUrl, QObject *parent)
     : QObject(parent),
       m_directory(!stateDirectory.isEmpty() ? stateDirectory : QDir::homePath() + "/.local/state/omarchy/agent-local"),
       m_keyPath(!keyPath.isEmpty() ? keyPath : QDir::homePath() + "/.config/omarchy/agent-local/key"),
       m_command(!command.isEmpty() ? command : QStandardPaths::findExecutable("omarchy-models")),
-      m_meminfo(!meminfo.isEmpty() ? meminfo : "/proc/meminfo") {
+      m_meminfo(!meminfo.isEmpty() ? meminfo : "/proc/meminfo"), m_strataUrl(strataUrl) {
     // The engine replaces its files whole, which drops a file watch, so the
     // watch is armed again after every change.
     m_debounce.setSingleShot(true);
@@ -35,6 +41,22 @@ Models::Models(const QString &stateDirectory, const QString &keyPath, const QStr
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { m_debounce.start(); });
     connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, [this] { m_debounce.start(); });
     connect(&m_debounce, &QTimer::timeout, this, &Models::reload);
+
+    // The text model's endpoint, resolved the way the lyricist resolves it:
+    // a URL handed in, then the environment, then the settings. Strata serves
+    // /health and /unload at the root of it, whatever path the lyricist uses.
+    if (m_strataUrl.isEmpty()) {
+        QString url = qEnvironmentVariable("FLOWTUNES_LLM_URL");
+        if (url.isEmpty())
+            url = QSettings().value(QStringLiteral("llm/url")).toString();
+        const QUrl endpoint(url);
+        m_strataUrl = endpoint.host().isEmpty()
+                              ? QString()
+                              : endpoint.scheme() + "://" + endpoint.host()
+                                        + (endpoint.port() > 0 ? ":" + QString::number(endpoint.port()) : QString());
+    }
+    m_strataTimer.setInterval(2000);
+    connect(&m_strataTimer, &QTimer::timeout, this, &Models::strataProbe);
 
     connect(&m_process, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
         if (code != 0 || status != QProcess::NormalExit) {
@@ -350,7 +372,7 @@ QByteArray Models::key() const {
 
 void Models::start() {
     if (m_found.state == "installed")
-        run({{"start", m_found.id}});
+        roomForStrata([this] { run({{"start", m_found.id}}); });
 }
 
 void Models::makeRoom() {
@@ -360,7 +382,9 @@ void Models::makeRoom() {
     for (const QString &id : m_found.blockerIds)
         commands << QStringList{"stop", id};
     commands << QStringList{"start", m_found.id};
-    run(commands);
+    // One of the way out can be a text model the engine doesn't know: it is
+    // asked to unload before the stops go out, as a launcher clears the card.
+    roomForStrata([this, commands] { run(commands); });
 }
 
 QString Models::logo(const QString &vendor, bool light) {
@@ -465,6 +489,66 @@ void Models::runNext() {
     if (!m_queue.isEmpty())
         m_process.start(m_command, m_queue.takeFirst());
     emit changed();
+}
+
+// The card is asked to be free before a start: Strata's /unload refuses with
+// 409 while a generation is active and never interrupts one, so a busy model
+// is simply asked again until it lets go or the deadline passes. A lazy
+// server loads itself again when the next request comes, so nothing has to
+// put it back.
+void Models::roomForStrata(std::function<void()> then) {
+    // A wait already in flight ends in the same start.
+    if (m_strataPolls > 0 || m_strataTimer.isActive())
+        return;
+    if (m_strataUrl.isEmpty()) {
+        then();
+        return;
+    }
+    m_strataThen = std::move(then);
+    m_strataPolls = 0;
+    strataProbe();
+}
+
+void Models::strataProbe() {
+    if (++m_strataPolls > strataDeadline) {
+        finishStrata();
+        return;
+    }
+    QNetworkRequest request(QUrl(m_strataUrl + "/health"));
+    QNetworkReply *reply = m_net.get(request);
+    // A server that stops answering mid-probe would hold the start with it.
+    QTimer::singleShot(5000, reply, [reply] {
+        if (!reply->isFinished())
+            reply->abort();
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        reply->deleteLater();
+        const QJsonObject health = QJsonDocument::fromJson(reply->readAll()).object();
+        const bool loaded =
+                health.value("service").toString() == QLatin1String("strata") && health.value("loaded").toBool();
+        if (!loaded) {
+            finishStrata();
+            return;
+        }
+        QNetworkRequest unload(QUrl(m_strataUrl + "/unload"));
+        unload.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+        QNetworkReply *asked = m_net.post(unload, QByteArray("{}"));
+        connect(asked, &QNetworkReply::finished, asked, &QObject::deleteLater);
+        QTimer::singleShot(15000, asked, [asked] {
+            if (!asked->isFinished())
+                asked->abort();
+        });
+        m_strataTimer.start();
+    });
+}
+
+void Models::finishStrata() {
+    m_strataTimer.stop();
+    m_strataPolls = 0;
+    const auto then = std::move(m_strataThen);
+    m_strataThen = nullptr;
+    if (then)
+        then();
 }
 
 void Models::reload() {

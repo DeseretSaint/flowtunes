@@ -498,7 +498,7 @@ void Flow::compose() {
             } else {
                 self->submitSong(caption, QString(), language, sung, {}, {}, {}, {});
             }
-        });
+        }, Genres::brief(m_genre));
         return;
     }
     submitSong(caption, QString(), language, sung, {}, {}, {}, {});
